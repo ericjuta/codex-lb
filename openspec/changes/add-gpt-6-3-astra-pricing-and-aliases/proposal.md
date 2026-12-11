@@ -13,7 +13,8 @@ OpenAI published `gpt-6.3-astra` on the public API, and it is announced for Code
 
 - `api-keys`
 - `responses-api-compat`
+- `model-catalog-compat`
 
 ## Impact
 
-No migration. No bootstrap catalog entry is added: bootstrap slugs must exist upstream, and the Codex-side context window, plans and minimal client version are unknown until the live catalog lists the model. The live registry refresh supplies them when it does.
+No migration. A later refresh on 2026-12-11 confirmed the slug and inference. Bundle the captured Codex metadata for startup; refreshed snapshots remain authoritative.

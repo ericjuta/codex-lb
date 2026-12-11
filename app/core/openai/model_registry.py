@@ -319,6 +319,28 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
         },
     ),
     _bootstrap_model(
+        "gpt-6.3-astra",
+        "GPT-6.3-Astra",
+        description="Our most capable model for complex coding and professional work.",
+        prefer_websockets=True,
+        minimal_client_version="0.166.0",
+        reasoning_levels=_REASONING_LEVELS_ULTRA,
+        context_window=272_000,
+        input_modalities=("text", "image", "audio"),
+        default_reasoning_level="medium",
+        priority=1,
+        available_in_plans=_BOOTSTRAP_GPT62_AVAILABLE_IN_PLANS,
+        raw={
+            **_gpt6_raw(
+                default_service_tier=None,
+                service_tier_description="2x speed, increased usage",
+                multi_agent_reasoning_effort="xhigh",
+                node_repl_auto_review_required=True,
+            ),
+            **_GPT62_RAW_OVERRIDES,
+        },
+    ),
+    _bootstrap_model(
         "gpt-6.2-astra",
         "GPT-6.2-Astra",
         description="Our most capable model for complex coding and professional work.",

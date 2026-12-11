@@ -56,6 +56,7 @@ EXPECTED_GPT6_MODEL_PLANS = {
 
 EXPECTED_BOOTSTRAP_MINIMAL_CLIENT_VERSIONS = {
     "gpt-6.2-sol": "0.166.0",
+    "gpt-6.3-astra": "0.166.0",
     "gpt-6.2-astra": "0.166.0",
     "gpt-6.1-terra": "0.153.0",
     "gpt-6-astra": "0.153.0",
@@ -224,6 +225,19 @@ def test_bootstrap_gpt_6_2_models_match_live_catalog_capture():
         assert model.raw["multi_agent_reasoning_effort"] == "xhigh"
         assert model.available_in_plans == expected_plans
         assert registry.prefers_websockets(model.slug) is True
+
+
+def test_bootstrap_astra_63_matches_codex_catalog():
+    models = ModelRegistry(ttl_seconds=60.0).get_models_with_fallback()
+    astra = models["gpt-6.3-astra"]
+    assert astra.context_window == 272_000
+    assert astra.raw["max_context_window"] == 872_000
+    assert astra.default_reasoning_level == "medium"
+    assert astra.priority == 1
+    assert astra.input_modalities == ("text", "image", "audio")
+    assert astra.available_in_plans == models["gpt-6.2-astra"].available_in_plans
+    assert astra.prefer_websockets is True
+    assert [tier["id"] for tier in astra.raw["service_tiers"]] == ["priority"]
 
 
 def test_bootstrap_models_include_representative_upstream_metadata():

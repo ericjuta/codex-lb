@@ -10,6 +10,7 @@ pytestmark = pytest.mark.integration
 
 BOOTSTRAP_MODEL_SLUGS = {
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.1-terra",
     "gpt-6-astra",
@@ -46,6 +47,7 @@ EXPECTED_CORE_MODEL_PLANS = {
 
 EXPECTED_BOOTSTRAP_MINIMAL_CLIENT_VERSIONS = {
     "gpt-6.2-sol": "0.166.0",
+    "gpt-6.3-astra": "0.166.0",
     "gpt-6.2-astra": "0.166.0",
     "gpt-6.1-terra": "0.153.0",
     "gpt-6-astra": "0.153.0",
@@ -210,6 +212,10 @@ async def test_v1_models_uses_bootstrap_models_when_registry_not_populated(async
     assert sol62["metadata"]["input_context_window"] == 500_000
     assert sol62["context_length"] == 500_000
     assert sol62["max_output_tokens"] == 128_000
+    astra63 = entries["gpt-6.3-astra"]
+    assert astra63["metadata"]["input_context_window"] == 272_000
+    assert astra63["context_length"] == 272_000
+    assert astra63["max_output_tokens"] == 128_000
     astra62 = entries["gpt-6.2-astra"]
     assert astra62["metadata"]["input_context_window"] == 272_000
     assert astra62["context_length"] == 272_000
