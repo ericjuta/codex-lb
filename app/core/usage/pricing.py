@@ -119,6 +119,26 @@ DEFAULT_PRICING_MODELS: dict[str, ModelPrice] = {
         long_context_cached_input_per_1m=0.8,
         long_context_output_per_1m=60.0,
     ),
+    # GPT-6.3 Astra publishes the GPT-6.2 Astra rates but no Ultrafast tier,
+    # so Ultrafast requests bill at Fast rates (2026-12-11).
+    "gpt-6.3-astra": ModelPrice(
+        input_per_1m=8.0,
+        cached_input_per_1m=0.4,
+        output_per_1m=40.0,
+        priority_input_per_1m=16.0,
+        priority_cached_input_per_1m=0.8,
+        priority_output_per_1m=80.0,
+        priority_long_context_input_per_1m=32.0,
+        priority_long_context_cached_input_per_1m=1.6,
+        priority_long_context_output_per_1m=120.0,
+        batch_input_per_1m=4.0,
+        batch_cached_input_per_1m=0.2,
+        batch_output_per_1m=20.0,
+        long_context_threshold_tokens=272_000,
+        long_context_input_per_1m=16.0,
+        long_context_cached_input_per_1m=0.8,
+        long_context_output_per_1m=60.0,
+    ),
     "gpt-6.2-sol": ModelPrice(
         input_per_1m=2.0,
         cached_input_per_1m=0.1,
@@ -514,6 +534,7 @@ DEFAULT_PRICING_MODELS: dict[str, ModelPrice] = {
 }
 
 DEFAULT_MODEL_ALIASES: dict[str, str] = {
+    "gpt-6.3-astra*": "gpt-6.3-astra",
     "gpt-6.2-astra*": "gpt-6.2-astra",
     "gpt-6.2-sol*": "gpt-6.2-sol",
     "gpt-6.1-sol*": "gpt-6.1-sol",

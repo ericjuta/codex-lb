@@ -67,6 +67,7 @@ def test_get_pricing_for_model_gpt_5_4_alias():
 @pytest.mark.parametrize(
     ("requested_model", "canonical_model"),
     [
+        ("gpt-6.3-astra-2026-12-10", "gpt-6.3-astra"),
         ("gpt-6.2-astra-2026-11-10", "gpt-6.2-astra"),
         ("gpt-6.2-sol-2026-11-10", "gpt-6.2-sol"),
         ("gpt-6.1-sol", "gpt-6.1-sol"),
@@ -537,6 +538,13 @@ def test_calculate_cost_from_usage_gpt_5_4_nano():
         ("gpt-6.2-astra", "ultrafast", 400_000.0, 0.2 * 48 + 0.2 * 2.4 + 0.1 * 180),
         ("gpt-6.2-astra", "batch", 200_000.0, 0.1 * 4 + 0.1 * 0.2 + 0.1 * 20),
         ("gpt-6.2-astra", "flex", 200_000.0, 0.1 * 8 + 0.1 * 0.4 + 0.1 * 40),
+        ("gpt-6.3-astra", None, 200_000.0, 0.1 * 8 + 0.1 * 0.4 + 0.1 * 40),
+        ("gpt-6.3-astra", None, 400_000.0, 0.2 * 16 + 0.2 * 0.8 + 0.1 * 60),
+        ("gpt-6.3-astra", "priority", 200_000.0, 0.1 * 16 + 0.1 * 0.8 + 0.1 * 80),
+        # GPT-6.3 Astra has no Ultrafast tier: Fast rates apply.
+        ("gpt-6.3-astra", "ultrafast", 200_000.0, 0.1 * 16 + 0.1 * 0.8 + 0.1 * 80),
+        ("gpt-6.3-astra", "batch", 200_000.0, 0.1 * 4 + 0.1 * 0.2 + 0.1 * 20),
+        ("gpt-6.3-astra", "flex", 200_000.0, 0.1 * 8 + 0.1 * 0.4 + 0.1 * 40),
         ("gpt-6.2-sol", None, 400_000.0, 0.2 * 4 + 0.2 * 0.2 + 0.1 * 15),
         ("gpt-6.2-sol", "priority", 400_000.0, 0.2 * 8 + 0.2 * 0.4 + 0.1 * 30),
         ("gpt-6.2-sol", "ultrafast", 200_000.0, 0.1 * 6 + 0.1 * 0.3 + 0.1 * 30),
