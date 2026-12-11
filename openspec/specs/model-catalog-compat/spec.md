@@ -2,7 +2,9 @@
 
 ## Purpose
 Describe bootstrap and refreshed model discovery, catalog authority, and context-window metadata for OpenAI-compatible and Codex-native endpoints.
+
 ## Requirements
+
 ### Requirement: Bootstrap model catalog is available before refresh
 
 Before the first successful registry refresh, `GET /v1/models` and `GET /backend-api/codex/models` MUST serve a conservative bundled static startup/offline catalog of known Codex slugs. Refreshed upstream data remains authoritative once available. The bootstrap MUST include `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.3-codex`, `gpt-5.3-codex-spark`, `gpt-5.2`, and `codex-auto-review`, and MUST NOT invent unverified variants such as `gpt-5.5-pro`.
@@ -120,3 +122,11 @@ When serving `GET /backend-api/codex/models`, the system MUST keep Codex-native 
 - **WHEN** the upstream model catalog contains `gpt-5.5` with `context_window=272000`
 - **THEN** `GET /backend-api/codex/models` returns `gpt-5.5.context_window=272000`
 - **AND** it does not replace that field with `400000`
+
+### Requirement: Astra 6.3 startup discovery
+Before registry refresh, both model endpoints MUST include `gpt-6.3-astra` with 272000 context. The native catalog MUST advertise 872000 maximum context, medium default reasoning, text/image/audio, Fast only, minimum client 0.166.0 and the captured Astra paid plans. Refreshed data MUST supersede bootstrap.
+
+#### Scenario: Startup before refresh
+- **WHEN** a client lists models before the first successful refresh
+- **THEN** `/v1/models` reports 128000 maximum output tokens for Astra 6.3
+- **AND** the native catalog advertises WebSocket preference for that model

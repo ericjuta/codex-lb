@@ -3,7 +3,9 @@
 ## Purpose
 
 Define API key lifecycle, enforcement, accounting, and dashboard management contracts for downstream clients.
+
 ## Requirements
+
 ### Requirement: API Key creation
 
 The system SHALL support admin key creation via `POST /api/api-keys/`: required `name`, optional `allowed_models` (list), `weekly_token_limit` (integer), `expires_at` (ISO 8601 datetime), and `assigned_account_ids` (list).
@@ -224,6 +226,7 @@ The proxy service layer, not middleware, SHALL enforce per-key model restriction
 - **WHEN** a key has `allowed_models: null` and `apply_to_codex_model: true`
 - **AND** the key calls `GET /backend-api/codex/models`
 - **THEN** the response preserves the original `/backend-api/codex/models` behavior because there is no allowlist to apply
+
 ### Requirement: Weekly token usage tracking
 
 The system SHALL atomically increment `weekly_tokens_used` on the API key record when a proxy request completes with token usage data. The token count MUST be `input_tokens + output_tokens`. If token usage is unavailable (error response), the counter MUST NOT be incremented.
@@ -310,6 +313,7 @@ Create/edit API key dialogs SHALL put an `Apply to codex /model` checkbox direct
 #### Scenario: Edit key with stored codex model visibility option
 - **WHEN** an admin opens the edit API key dialog for a key with `apply_to_codex_model: true`
 - **THEN** the `Apply to codex /model` checkbox is shown as checked
+
 ### Requirement: Cost accounting uses model and service-tier pricing
 API key `cost_usd` MUST use resolved model pricing and the upstream response's authoritative `service_tier`, falling back to the forwarded request tier only if omitted. Non-standard tiers MUST use published pricing for the tier actually used, not standard-tier pricing.
 
@@ -861,3 +865,21 @@ Default stream API-key settlement MUST await in the request/response path, not d
 - **WHEN** both primary settlement and fallback release fail
 - **THEN** the stream does not record account health
 - **AND** any deferred penalty remains unapplied
+
+### Requirement: GPT-6.3 Astra costs use model-specific published pricing
+
+The system MUST resolve `gpt-6.3-astra*` to the rates below. Long-context rates MUST apply to the full request only when input exceeds `272000` tokens. Flex requests MUST price at Standard and `ultrafast` requests MUST price at Priority/Fast, because neither tier is published for this model.
+
+#### Scenario: GPT-6.3 Astra costs follow the published rate card
+- **WHEN** accounting prices a `gpt-6.3-astra` request
+- **THEN** it uses these USD rates per million tokens:
+
+| Tier | Input | Cached input | Output | Long input | Long cached input | Long output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard | 8 | 0.40 | 40 | 16 | 0.80 | 60 |
+| Priority/Fast | 16 | 0.80 | 80 | 32 | 1.60 | 120 |
+| Batch | 4 | 0.20 | 20 | 8 | 0.40 | 30 |
+
+#### Scenario: Ultrafast falls back to Fast rates
+- **WHEN** a `gpt-6.3-astra` request uses the `ultrafast` tier
+- **THEN** short-context rates are `16` input, `0.80` cached input and `80` output

@@ -3,7 +3,9 @@
 ## Purpose
 
 Define Responses API compatibility contracts so Codex, OpenCode, and OpenAI-style clients preserve expected behavior.
+
 ## Requirements
+
 ### Requirement: Internal Responses Lite header is forwarded upstream
 
 The service MUST forward the inbound `X-OpenAI-Internal-Codex-Responses-Lite` header unchanged to upstream Responses, compact, or WebSocket transports. It MUST NOT remove the header to disable Responses Lite.
@@ -211,7 +213,6 @@ Direct WebSocket `response.create` with `previous_response_id` and self-containe
 - **THEN** the service MUST NOT replay that payload as a fresh turn without `previous_response_id`
 - **AND** the downstream client receives a retryable continuity failure rather than a fabricated fresh turn
 
-
 ### Requirement: WebSocket tool-search fresh retries require completed client-owned pairs
 
 Direct WebSocket fresh retries MUST require ordered, self-contained `tool_search_call`/`tool_search_output` pairs with omitted/client execution. Status MUST be completed, omitted, or null. Others are incomplete. Calls MUST have dictionary `arguments`; outputs MUST have exactly one of list `tools` or string `output`. Server execution, missing preceding calls, incomplete/malformed pairs MUST be rejected. HTTP compact/fresh-resend policy and anchored WebSocket trimming MUST remain unchanged.
@@ -280,7 +281,6 @@ Retained self-contained direct WebSocket `response.create` retries without `prev
 
 Oversized compact trimming MUST reserve bounded historical side-effect pairs before optional ordinary head/tail context, using downstream replay deduplication's classifier: code-mode `exec`/`collaboration` wrappers, lower-level spellings, and recognised parallel batches. Required state anchors/current item remain mandatory. Matching call/output pairs MUST stay together. If required state leaves no room, a pair MAY become a trim marker. Calls without non-empty `call_id` MUST NOT become anchors.
 
-
 #### Scenario: Code-mode side effect survives an oversized compact input
 
 - **WHEN** an oversized compact input contains a historical custom `exec` or
@@ -289,14 +289,12 @@ Oversized compact trimming MUST reserve bounded historical side-effect pairs bef
   the pair fits with required state
 - **AND** optional ordinary tail context is dropped before that pair
 
-
 #### Scenario: Historical side-effect pair cannot fit with required state
 
 - **WHEN** required state anchors and the current required item leave no room
   for a historical side-effect call and its matching output
 - **THEN** compact trimming drops the entire historical pair
 - **AND** it does not retain only one member of that pair
-
 
 #### Scenario: Side-effect call lacks a usable pair key
 
@@ -2089,3 +2087,11 @@ If upstream completes a turn whose replayed side-effecting call was suppressed, 
 - **WHEN** the upstream emits `response.completed` for that replay
 - **THEN** the downstream terminal uses `duplicate_tool_call_replay_suppressed`
 - **AND** the upstream account is not penalized for the intentionally suppressed replay
+
+### Requirement: GPT-6.3 Astra Cursor aliases use existing suffix normalization
+
+The existing Cursor reasoning and speed suffix normalization MUST support `gpt-6.3-astra` with unchanged precedence rules.
+
+#### Scenario: GPT-6.3 Astra reasoning and speed labels normalize
+- **WHEN** a request names `gpt-6.3-astra-extra-high-fast` without explicit reasoning or service-tier fields
+- **THEN** the forwarded model is `gpt-6.3-astra`, reasoning effort is `high`, and service tier is `priority`
