@@ -8,9 +8,6 @@ the relay feeds one upstream event at a time via :meth:`process_event`, and the
 fold returns the downstream events to emit plus, when a round truncates on the
 ``518*n - 2`` fingerprint, the continuation request body to resend upstream.
 
-It reuses the exact helpers behind the HTTP engine so the reconstructed stream
-(index/sequence rewriting, buffered final answer, summed usage, proxy metadata)
-is byte-compatible with the HTTP fold.
 """
 
 from __future__ import annotations
@@ -151,6 +148,7 @@ class _WebSocketContinuationFold:
         self._round_number += 1
         self._output_index_map: dict[Any, int] = {}
         self._item_kind: dict[Any, str] = {}
+        self._answer_committed = False
         self._buffered_outputs: list[_BufferedOutput] = []
         self._round_reasoning: list[dict[str, Any]] = []
 
@@ -191,8 +189,16 @@ class _WebSocketContinuationFold:
         upstream_output_index = event.get("output_index")
         if event_type == "response.output_item.added":
             item = _item_payload(event)
-            if item.get("type") == "reasoning":
-                self._item_kind[upstream_output_index] = "reasoning"
+            # Once delivered, an answer cannot be withdrawn for a hidden replay.
+            stream_answer = (
+                item.get("type") == "message"
+                and item.get("role") == "assistant"
+                and not self._buffered_outputs
+                and (self._round_number > self._config.max_continue or "reasoning" not in self._item_kind.values())
+            )
+            if stream_answer or item.get("type") == "reasoning":
+                self._answer_committed |= stream_answer
+                self._item_kind[upstream_output_index] = "answer" if stream_answer else "reasoning"
                 self._output_index_map[upstream_output_index] = self._downstream_output_index
                 event["output_index"] = self._downstream_output_index
                 self._downstream_output_index += 1
@@ -210,14 +216,15 @@ class _WebSocketContinuationFold:
             return _FoldOutcome()
 
         kind = self._item_kind.get(upstream_output_index)
-        if kind == "reasoning":
+        if kind in {"reasoning", "answer"}:
             if upstream_output_index in self._output_index_map:
                 event["output_index"] = self._output_index_map[upstream_output_index]
             self._assign_sequence(event)
             if event_type == "response.output_item.done":
-                reasoning_item = _item_payload(event)
-                self._round_reasoning.append(reasoning_item)
-                self._final_output.append(reasoning_item)
+                completed_item = _item_payload(event)
+                if kind == "reasoning":
+                    self._round_reasoning.append(completed_item)
+                self._final_output.append(completed_item)
             return _FoldOutcome(downstream=[event])
         if kind == "buffered":
             entry = _find_buffer(self._buffered_outputs, upstream_output_index)
@@ -275,6 +282,9 @@ class _WebSocketContinuationFold:
         if should_continue_round and _has_buffered_client_tool_calls(self._buffered_outputs):
             should_continue_round = False
             fold_stop_reason = "buffered_tool_calls"
+        if should_continue_round and self._answer_committed:
+            should_continue_round = False
+            fold_stop_reason = "answer_committed"
         if should_continue_round and chained_anchor is not None:
             terminal_id = _response_payload(terminal).get("id")
             round_anchor = terminal_id.strip() if isinstance(terminal_id, str) and terminal_id.strip() else None
@@ -295,6 +305,8 @@ class _WebSocketContinuationFold:
             # continuation does or deliberately does not fire); non-truncated
             # turns are the uninteresting common path.
             decision_label = "continue" if should_continue_round else (stopped_reason or "stop")
+            if decision_label == "answer_committed":
+                decision_label = "stop"
             logger.info(
                 "codex_continuation_ws round=%s reasoning_tokens=%s tier=%s has_encrypted=%s decision=%s"
                 " client=%s effort=%s",

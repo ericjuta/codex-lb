@@ -747,3 +747,34 @@ def test_ws_fold_aligned_sequences_stay_monotonic_after_buffered_preamble() -> N
     assert sequences[0] == 0
     assert 0 not in sequences[1:]
     assert min(event["sequence_number"] for event in down2) > max(round_one_sequences)
+
+
+@pytest.mark.parametrize("reasoning_first", [False, True])
+def test_progressive_answer_before_terminal(reasoning_first: bool) -> None:
+    fold = _WebSocketContinuationFold(
+        CodexContinuationConfig(max_continue=0 if reasoning_first else 2), {"model": "gpt-6.3-astra", "input": []}
+    )
+    fold.process_event({"type": "response.created", "response": {"id": "resp"}})
+    reasoning = _reasoning_events(output_index=int(not reasoning_first), item_id="rs", encrypted_content="enc")
+    if reasoning_first:
+        _drive(fold, reasoning)
+    for event in _message_events(output_index=int(reasoning_first), item_id="msg", text="live"):
+        assert fold.process_event(event).downstream == [event]
+    if not reasoning_first:
+        _drive(fold, reasoning)
+    result = fold.process_event(_completed("resp", input_tokens=100, output_tokens=600, reasoning_tokens=516))
+    assert result.continuation_request is None
+    assert len(result.downstream) == 1
+    items = result.downstream[0]["response"]["output"]
+    assert [item["id"] for item in items] == (["rs", "msg"] if reasoning_first else ["msg", "rs"])
+
+
+def test_speculative_message_waits_for_terminal() -> None:
+    fold = _WebSocketContinuationFold(CodexContinuationConfig(), {"model": "gpt-6.3-astra", "input": []})
+    fold.process_event({"type": "response.created", "response": {"id": "resp"}})
+    _drive(fold, _reasoning_events(output_index=0, item_id="rs", encrypted_content="enc"))
+    for event in _message_events(output_index=1, item_id="msg", text="partial"):
+        assert not fold.process_event(event).downstream
+    result = fold.process_event(_completed("resp", input_tokens=100, output_tokens=600, reasoning_tokens=516))
+    assert result.continuation_request is not None
+    assert not result.downstream
