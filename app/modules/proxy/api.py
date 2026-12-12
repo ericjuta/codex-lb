@@ -3702,6 +3702,10 @@ async def _stream_responses(
         if downstream_turn_state is not None
         else {}
     )
+    # The route and the service observe the same take(), including when
+    # the reservation was supplied by the forwarding instance.
+    local_reservation = _LocalStreamReservation(reservation) if reservation is not None else None
+    forwarded_override = local_reservation if forwarded_request and not owns_reservation else None
     if compact_payload is not None:
         try:
             try:
@@ -3711,7 +3715,7 @@ async def _stream_responses(
                     codex_session_affinity=codex_session_affinity,
                     openai_cache_affinity=openai_cache_affinity,
                     api_key=api_key,
-                    api_key_reservation=reservation,
+                    api_key_reservation=local_reservation,
                     client_ip=client_ip,
                 )
             except NotImplementedError:
@@ -3722,18 +3726,28 @@ async def _stream_responses(
                         code="not_implemented",
                     )
                 )
-                return _logged_error_json_response(
+                rejection = _logged_error_json_response(
                     request,
                     501,
                     error.model_dump(mode="json", exclude_none=True),
                     headers=rate_limit_headers,
                 )
+                if forwarded_override is not None and forwarded_override.reservation is not None:
+                    return _decline_forwarded_reservation(rejection)
+                return rejection
+            except AppError as exc:
+                if forwarded_override is None or forwarded_override.reservation is None:
+                    raise
+                return _decline_forwarded_app_error(request, exc)
             except ProxyResponseError as exc:
-                return _stream_startup_error_response(
+                rejection = _stream_startup_error_response(
                     request,
                     exc,
                     headers=rate_limit_headers,
                 )
+                if forwarded_override is not None and forwarded_override.reservation is not None:
+                    return _decline_forwarded_reservation(rejection)
+                return rejection
             compact_item = _compact_response_output_item(compact_result)
             if compact_item is None:
                 error = openai_error(
@@ -3759,12 +3773,14 @@ async def _stream_responses(
                 },
             )
         finally:
-            if owns_reservation:
-                await _release_reservation(reservation)
-    # Both the probe and the service observe the same take(), including when
-    # the reservation was supplied by the forwarding instance.
-    local_reservation = _LocalStreamReservation(reservation) if reservation is not None else None
-    forwarded_override = local_reservation if forwarded_request and not owns_reservation else None
+            if (
+                owns_reservation
+                and local_reservation is not None
+                and (unclaimed := local_reservation.take()) is not None
+            ):
+                cancellation = await _shared_await_cleanup_deferring_cancellation(_release_reservation(unclaimed))
+                if cancellation is not None:
+                    raise cancellation
     capacity_wait_event = asyncio.Event()
     capacity_ready_event = _CapacityStartupReadyEvent()
     payload.stream = True

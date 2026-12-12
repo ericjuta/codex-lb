@@ -35,9 +35,14 @@ from app.db.models import Account, DashboardSettings, StickySessionKind
 from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyRequestUsageBudget,
+    ApiKeysService,
     ApiKeyUsageReservationData,
 )
-from app.modules.proxy._service.support import _request_log_useragent_fields, _RequestLogFailureMetadata
+from app.modules.proxy._service.support import (
+    _LocalStreamReservation,
+    _request_log_useragent_fields,
+    _RequestLogFailureMetadata,
+)
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _is_synthesized_turn_state,
@@ -543,9 +548,13 @@ class _CompactMixin:
         codex_session_affinity: bool = False,
         openai_cache_affinity: bool = False,
         api_key: ApiKeyData | None = None,
-        api_key_reservation: ApiKeyUsageReservationData | None = None,
+        api_key_reservation: ApiKeyUsageReservationData | _LocalStreamReservation | None = None,
         client_ip: str | None = None,
     ) -> CompactResponsePayload:
+        local_reservation = None
+        if isinstance(api_key_reservation, _LocalStreamReservation):
+            local_reservation = api_key_reservation
+            api_key_reservation = None
         proxy = cast(_CompactServiceProtocol, self)
         _maybe_log_proxy_request_payload("compact", payload, headers)
         filtered = filter_inbound_headers(headers)
@@ -700,6 +709,18 @@ class _CompactMixin:
                     response=response,
                     request_service_tier=request_service_tier,
                 )
+                if not reservation_released and local_reservation is not None and api_key_reservation is not None:
+                    # Keep the trigger route's last recovery attempt inside its settlement owner.
+                    # The original persistence error still wins, even when recovery succeeds.
+                    try:
+                        async with proxy._repo_factory() as repos:
+                            await ApiKeysService(repos.api_keys).release_usage_reservation(
+                                api_key_reservation.reservation_id
+                            )
+                    except Exception:
+                        logger.warning(
+                            "Compact trigger release recovery failed request_id=%s", request_id, exc_info=True
+                        )
                 if reservation_released:
                     await flush_deferred_health()
                 if settlement_confirmed:
@@ -781,6 +802,9 @@ class _CompactMixin:
             await proxy._load_balancer.mark_permanent_failure(failed_account, failed_code)
 
         try:
+            # Earlier validation and affinity failures still belong to the route.
+            if local_reservation is not None:
+                api_key_reservation = local_reservation.take()
 
             async def _call_compact(
                 target: Account,

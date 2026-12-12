@@ -1599,3 +1599,53 @@ async def test_internal_bridge_rejects_unknown_legacy_anchor_before_terminal_com
         previous_response_id=None,
         api_key=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_compact_trigger_defers_repeated_cancellation_until_unclaimed_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.core.openai.requests import ResponsesRequest
+
+    reservation = object()
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    finished: list[object] = []
+
+    async def release(value: object) -> None:
+        started.set()
+        await proceed.wait()
+        finished.append(value)
+
+    monkeypatch.setattr(proxy_api_module, "_release_reservation", release)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_api_module, "resolve_request_client_host", lambda request: None)
+    service = SimpleNamespace(compact_responses=AsyncMock(side_effect=asyncio.CancelledError()))
+    caller = asyncio.create_task(
+        proxy_api_module._stream_responses(
+            cast(Any, SimpleNamespace(headers={})),
+            ResponsesRequest.model_validate(
+                {
+                    "model": "gpt-5.1",
+                    "instructions": "hi",
+                    "input": [{"role": "user", "content": "hi"}, {"type": "compaction_trigger"}],
+                }
+            ),
+            cast(Any, SimpleNamespace(service=service)),
+            None,
+            codex_session_affinity=True,
+            include_rate_limit_headers=False,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    caller.cancel()
+    await asyncio.sleep(0)
+    caller.cancel()
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert finished == [reservation]

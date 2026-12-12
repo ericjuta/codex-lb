@@ -993,7 +993,8 @@ async def test_proxy_compact_repeated_401_settles_reservation_if_error_recording
 
 
 @pytest.mark.asyncio
-async def test_proxy_compact_forwarded_bridge_preflight_budget_exhausted_settles_reservation(async_client, monkeypatch):
+@pytest.mark.parametrize("early_rejection", [False, True])
+async def test_proxy_compact_forwarded_bridge_reservation_handoff(async_client, monkeypatch, early_rejection):
     """Regression (route-level, forwarded bridge path): a compact request that
     reaches the OWNER instance via the internal bridge forward — where
     ``owns_reservation`` is false so ``compact_responses`` is the SOLE settler —
@@ -1107,6 +1108,21 @@ async def test_proxy_compact_forwarded_bridge_preflight_budget_exhausted_settles
         context=context,
     )
 
+    releases: list[str] = []
+    release = ApiKeysService.release_usage_reservation
+
+    async def counted_release(self, reservation_id):
+        releases.append(reservation_id)
+        await release(self, reservation_id)
+
+    monkeypatch.setattr(ApiKeysService, "release_usage_reservation", counted_release)
+    if early_rejection:
+        monkeypatch.setattr(
+            proxy_module.ProxyService,
+            "_resolve_file_account_for_responses",
+            AsyncMock(side_effect=ProxyResponseError(400, openai_error("invalid_request_error", "Invalid file"))),
+        )
+
     # Force the compact preflight budget to read as exhausted (account selection
     # uses the real service.py deadline, so a healthy account is still selected;
     # the first compact-module budget check then trips the budget-exhausted
@@ -1119,6 +1135,14 @@ async def test_proxy_compact_forwarded_bridge_preflight_budget_exhausted_settles
         headers=headers,
     )
 
+    if early_rejection:
+        assert response.status_code == 400
+        assert response.headers["x-codex-bridge-reservation-declined"] == "1"
+        assert releases == []
+        return
+
+    assert "x-codex-bridge-reservation-declined" not in response.headers
+    assert releases == [reservation.reservation_id]
     # Budget exhaustion surfaces as a 502 upstream_request_timeout from the owner.
     assert response.status_code == 502, response.text
     assert response.json()["error"]["code"] == "upstream_request_timeout"
@@ -1385,3 +1409,80 @@ async def test_backend_compact_usage_settlement_failure_does_not_penalize_succes
     assert response.json()["error"]["code"] == "usage_settlement_failed"
     handle_stream_error.assert_not_awaited()
     record_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "status", "expected_calls"),
+    [
+        ("preflight", 400, ["release"]),
+        ("budget", 502, ["release"]),
+        ("success", 200, ["finalize"]),
+        ("retry", 502, ["release"] * 3),
+    ],
+)
+async def test_local_compact_trigger_settles_once(async_client, monkeypatch, outcome, status, expected_calls):
+    import app.modules.proxy._service.compact as compact_module
+
+    auth = _make_auth_json("acc_trigger", "trigger@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth), "application/json")}
+    )
+    assert imported.status_code == 200
+    settings = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert settings.status_code == 200
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "trigger-key",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1_000_000}],
+        },
+    )
+    assert created.status_code == 200
+    calls: list[str] = []
+    release = ApiKeysService.release_usage_reservation
+    finalize = ApiKeysService.finalize_usage_reservation
+
+    async def counted_release(self, reservation_id):
+        calls.append("release")
+        if outcome == "retry" and len(calls) <= 2:
+            raise RuntimeError("transient settlement failure")
+        return await release(self, reservation_id)
+
+    async def counted_finalize(self, reservation_id, **kwargs):
+        calls.append("finalize")
+        return await finalize(self, reservation_id, **kwargs)
+
+    async def fake_compact(*args, **kwargs):
+        return CompactResponsePayload.model_validate(
+            {
+                "object": "response.compaction",
+                "output": [{"type": "compaction", "encrypted_content": "summary"}],
+                "usage": {"input_tokens": 12, "output_tokens": 3, "total_tokens": 15},
+            }
+        )
+
+    monkeypatch.setattr(ApiKeysService, "release_usage_reservation", counted_release)
+    monkeypatch.setattr(ApiKeysService, "finalize_usage_reservation", counted_finalize)
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+    if outcome == "preflight":
+        monkeypatch.setattr(
+            proxy_module.ProxyService,
+            "_resolve_file_account_for_responses",
+            AsyncMock(side_effect=ProxyResponseError(400, openai_error("invalid_request_error", "Invalid file"))),
+        )
+    elif outcome in ("budget", "retry"):
+        monkeypatch.setattr(compact_module, "_remaining_budget_seconds", lambda deadline: 0.0)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {created.json()['key']}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+            "stream": True,
+        },
+    )
+    assert response.status_code == status, response.text
+    assert calls == expected_calls
