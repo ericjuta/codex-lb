@@ -30,6 +30,13 @@ class ProxyModelNotAllowed(AppError):
     error_type = "permission_error"
 
 
+class ProxyReasoningEffortNotAllowed(AppError):
+    status_code = 403
+    code = "reasoning_effort_not_allowed"
+    error_type = "permission_error"
+    param = "reasoning.effort"
+
+
 class ProxyRateLimitError(AppError):
     status_code = 429
     code = "rate_limit_exceeded"

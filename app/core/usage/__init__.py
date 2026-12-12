@@ -15,7 +15,7 @@ from app.core.usage.types import (
     UsageWindowSnapshot,
     UsageWindowSummary,
 )
-from app.db.models import Account
+from app.db.models import Account, AdditionalUsageHistory, UsageHistory
 
 PLAN_CAPACITY_CREDITS_PRIMARY = {
     "free": 0.0,
@@ -25,6 +25,7 @@ PLAN_CAPACITY_CREDITS_PRIMARY = {
     "edu": 225.0,
     "pro": 1500.0,
     "prolite": 1125.0,
+    "promax": 1500.0,
     "enterprise": 1500.0,
 }
 
@@ -36,6 +37,7 @@ PLAN_CAPACITY_CREDITS_SECONDARY = {
     "edu": 7560.0,
     "pro": 50400.0,
     "prolite": 37800.0,
+    "promax": 50400.0,
     "enterprise": 50400.0,
 }
 
@@ -46,10 +48,7 @@ PLAN_CAPACITY_CREDITS_MONTHLY = {
 # Rows written by the same upstream fetch land within milliseconds of each
 # other; a sibling row only proves a *later* fetch (one that no longer
 # reported the stale window) when it is newer by more than this margin. This
-# is the same-fetch threshold shared by the weekly-primary remap tiebreak and
-# the usage updater's sibling-row freshness logic. (Other modules keep their
-# own private 5.0 s constants for unrelated sibling logic; consolidating those
-# is out of scope for the weekly-primary tiebreak fix.)
+# is shared by monthly selection, weekly remapping and sibling-row freshness.
 SIBLING_FETCH_MARGIN_SECONDS = 5.0
 
 DEFAULT_WINDOW_MINUTES_PRIMARY = 300
@@ -75,14 +74,19 @@ def _normalize_window_key(window: str | None) -> str:
     return normalized
 
 
+def is_monthly_window_minutes(window_minutes: int | float | None) -> bool:
+    return window_minutes is not None and 28 * 24 * 60 <= window_minutes <= 32 * 24 * 60
+
+
 def normalize_rate_limit_windows(
     primary_window: UsageWindow | None,
     secondary_window: UsageWindow | None,
 ) -> NormalizedRateLimitWindows:
     if (
         primary_window is not None
-        and primary_window.limit_window_seconds == DEFAULT_WINDOW_MINUTES_MONTHLY * 60
-        and secondary_window is None
+        and primary_window.limit_window_seconds is not None
+        and is_monthly_window_minutes(primary_window.limit_window_seconds / 60)
+        and (secondary_window is None or secondary_window.limit_window_seconds == 0)
     ):
         return NormalizedRateLimitWindows(primary=None, secondary=None, monthly=primary_window)
     return NormalizedRateLimitWindows(primary=primary_window, secondary=secondary_window, monthly=None)
@@ -195,6 +199,56 @@ def capacity_for_plan(plan_type: str | None, window: str) -> float | None:
     return None
 
 
+def is_later_usage_fetch(recorded_at: datetime | None, previous_at: datetime | None) -> bool:
+    current = _normalize_recorded_at(recorded_at)
+    previous = _normalize_recorded_at(previous_at)
+    return (
+        current is not None
+        and previous is not None
+        and (current - previous).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+    )
+
+
+def select_long_window_entry[Secondary: UsageHistory | AdditionalUsageHistory](
+    *,
+    account: Account,
+    monthly_entry: UsageHistory | None,
+    secondary_entry: Secondary | None,
+    primary_entry: UsageHistory | AdditionalUsageHistory | None = None,
+) -> UsageHistory | Secondary | None:
+    """Select current long-window evidence without requiring a credit estimate."""
+    if monthly_entry is None:
+        return secondary_entry
+    if capacity_for_plan(account.plan_type, "monthly") is not None:
+        return monthly_entry
+    if monthly_entry.used_percent is None:
+        return secondary_entry
+    if any(
+        row is not None
+        and row.window_minutes != 0
+        and not is_monthly_window_minutes(row.window_minutes)
+        and is_later_usage_fetch(row.recorded_at, monthly_entry.recorded_at)
+        for row in (primary_entry, secondary_entry)
+    ):
+        return secondary_entry
+    return monthly_entry
+
+
+def current_primary_usage[Primary: UsageHistory | AdditionalUsageHistory](
+    primary: Primary | None, long_window: UsageHistory | AdditionalUsageHistory | None
+) -> Primary | None:
+    """Ignore older primary usage after a monthly-only snapshot replaces it."""
+    if (
+        primary is not None
+        and long_window is not None
+        and long_window.window == "monthly"
+        and long_window.used_percent is not None
+        and is_later_usage_fetch(long_window.recorded_at, primary.recorded_at)
+    ):
+        return None
+    return primary
+
+
 def default_window_minutes(window: str) -> int | None:
     window_key = _normalize_window_key(window)
     if window_key == "primary":
@@ -218,15 +272,6 @@ def is_weekly_window_minutes(window_minutes: int | None) -> bool:
     if secondary_default is None:
         return False
     return window_minutes == secondary_default
-
-
-def is_monthly_window_minutes(window_minutes: int | None) -> bool:
-    if window_minutes is None:
-        return False
-    monthly_default = default_window_minutes("monthly")
-    if monthly_default is None:
-        return False
-    return window_minutes == monthly_default
 
 
 def is_primary_window_minutes(window_minutes: int | None) -> bool:

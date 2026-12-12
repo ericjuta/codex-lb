@@ -973,17 +973,30 @@ async def test_accounts_list_maps_weekly_only_primary_to_secondary(async_client,
 
 
 @pytest.mark.asyncio
-async def test_accounts_list_exposes_monthly_only_free_quota(async_client, db_setup):
+@pytest.mark.parametrize("plan_type", ["free", "team"])
+@pytest.mark.parametrize("older_window", [None, "primary", "secondary"])
+async def test_accounts_list_exposes_monthly_only_quota(async_client, db_setup, plan_type, older_window):
+    now = utcnow()
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
 
-        await accounts_repo.upsert(_make_account("acc_free_monthly", "free-monthly@example.com", plan_type="free"))
+        await accounts_repo.upsert(_make_account("acc_monthly", "monthly@example.com", plan_type=plan_type))
+        if older_window is not None:
+            await usage_repo.add_entry(
+                "acc_monthly",
+                10.0,
+                window=older_window,
+                window_minutes=300 if older_window == "primary" else 10080,
+                recorded_at=now - timedelta(minutes=2),
+                credits_balance=5.0,
+            )
         await usage_repo.add_entry(
-            "acc_free_monthly",
+            "acc_monthly",
             24.0,
             window="monthly",
             window_minutes=43200,
+            recorded_at=now,
         )
 
     response = await async_client.get("/api/accounts")
@@ -991,7 +1004,8 @@ async def test_accounts_list_exposes_monthly_only_free_quota(async_client, db_se
     payload = response.json()
     accounts = {item["accountId"]: item for item in payload["accounts"]}
 
-    account = accounts["acc_free_monthly"]
+    account = accounts["acc_monthly"]
+    assert account["creditsBalance"] is None
     assert account["usage"]["primaryRemainingPercent"] is None
     assert account["usage"]["secondaryRemainingPercent"] is None
     assert account["usage"]["monthlyRemainingPercent"] == pytest.approx(76.0)
@@ -1107,7 +1121,9 @@ async def test_accounts_list_missing_primary_row_is_not_optimistic(async_client,
 
 
 @pytest.mark.asyncio
-async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_client, db_setup):
+@pytest.mark.parametrize("with_secondary", [False, True])
+async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_client, db_setup, with_secondary):
+    now = utcnow()
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
@@ -1120,19 +1136,23 @@ async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_cli
             100.0,
             window="monthly",
             window_minutes=43200,
+            recorded_at=now - timedelta(minutes=2),
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             10.0,
             window="primary",
             window_minutes=300,
+            recorded_at=now,
         )
-        await usage_repo.add_entry(
-            "acc_upgraded_monthly",
-            20.0,
-            window="secondary",
-            window_minutes=10080,
-        )
+        if with_secondary:
+            await usage_repo.add_entry(
+                "acc_upgraded_monthly",
+                20.0,
+                window="secondary",
+                window_minutes=10080,
+                recorded_at=now,
+            )
 
     response = await async_client.get("/api/accounts")
     assert response.status_code == 200
@@ -1142,10 +1162,10 @@ async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_cli
     account = accounts["acc_upgraded_monthly"]
     assert account["status"] == AccountStatus.ACTIVE.value
     assert account["usage"]["primaryRemainingPercent"] == pytest.approx(90.0)
-    assert account["usage"]["secondaryRemainingPercent"] == pytest.approx(80.0)
+    assert account["usage"]["secondaryRemainingPercent"] == (80.0 if with_secondary else None)
     assert account["usage"]["monthlyRemainingPercent"] is None
     assert account["windowMinutesPrimary"] == 300
-    assert account["windowMinutesSecondary"] == 10080
+    assert account["windowMinutesSecondary"] == (10080 if with_secondary else None)
     assert account["windowMinutesMonthly"] is None
 
 

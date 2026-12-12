@@ -2627,9 +2627,10 @@ async def test_select_account_uses_bootstrap_plan_filter_during_partial_first_re
 
 
 @pytest.mark.asyncio
-async def test_select_account_treats_prolite_as_pro_for_registry_plan_filter(monkeypatch) -> None:
-    account = _make_account("acc-prolite-plan-filtered", "prolite-plan-filtered@example.com")
-    account.plan_type = "prolite"
+@pytest.mark.parametrize("plan", ["prolite", "promax"])
+async def test_select_account_treats_pro_tiers_as_pro_for_registry_plan_filter(monkeypatch, plan) -> None:
+    account = _make_account("acc-pro-plan-filtered", "pro-plan-filtered@example.com")
+    account.plan_type = plan
     now = utcnow()
     now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
     primary_entry = UsageHistory(

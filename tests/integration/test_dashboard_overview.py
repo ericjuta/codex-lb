@@ -346,24 +346,25 @@ async def test_dashboard_overview_derives_quota_status_from_current_weekly_usage
 
 
 @pytest.mark.asyncio
-async def test_dashboard_overview_counts_prolite_capacity(async_client, db_setup):
+@pytest.mark.parametrize("plan,primary,secondary", [("prolite", 1125.0, 37800.0), ("promax", 1500.0, 50400.0)])
+async def test_dashboard_overview_counts_pro_tier_capacity(async_client, db_setup, plan, primary, secondary):
     now = utcnow().replace(microsecond=0)
 
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
 
-        await accounts_repo.upsert(_make_account("acc_prolite", "prolite@example.com", plan_type="prolite"))
+        await accounts_repo.upsert(_make_account("acc_pro_tier", "pro-tier@example.com", plan_type=plan))
         await usage_repo.add_entry(
-            "acc_prolite",
-            0.0,
+            "acc_pro_tier",
+            20.0,
             window="primary",
             window_minutes=300,
             recorded_at=now - timedelta(minutes=2),
         )
         await usage_repo.add_entry(
-            "acc_prolite",
-            0.0,
+            "acc_pro_tier",
+            25.0,
             window="secondary",
             window_minutes=10080,
             recorded_at=now - timedelta(minutes=1),
@@ -374,15 +375,15 @@ async def test_dashboard_overview_counts_prolite_capacity(async_client, db_setup
     payload = response.json()
     account = payload["accounts"][0]
 
-    assert account["planType"] == "prolite"
-    assert account["capacityCreditsPrimary"] == pytest.approx(1125.0)
-    assert account["remainingCreditsPrimary"] == pytest.approx(1125.0)
-    assert account["capacityCreditsSecondary"] == pytest.approx(37800.0)
-    assert account["remainingCreditsSecondary"] == pytest.approx(37800.0)
-    assert payload["summary"]["primaryWindow"]["capacityCredits"] == pytest.approx(1125.0)
-    assert payload["summary"]["primaryWindow"]["remainingCredits"] == pytest.approx(1125.0)
-    assert payload["summary"]["secondaryWindow"]["capacityCredits"] == pytest.approx(37800.0)
-    assert payload["summary"]["secondaryWindow"]["remainingCredits"] == pytest.approx(37800.0)
+    assert account["planType"] == plan
+    assert account["capacityCreditsPrimary"] == pytest.approx(primary)
+    assert account["remainingCreditsPrimary"] == pytest.approx(primary * 0.8)
+    assert account["capacityCreditsSecondary"] == pytest.approx(secondary)
+    assert account["remainingCreditsSecondary"] == pytest.approx(secondary * 0.75)
+    assert payload["summary"]["primaryWindow"]["capacityCredits"] == pytest.approx(primary)
+    assert payload["summary"]["primaryWindow"]["remainingCredits"] == pytest.approx(primary * 0.8)
+    assert payload["summary"]["secondaryWindow"]["capacityCredits"] == pytest.approx(secondary)
+    assert payload["summary"]["secondaryWindow"]["remainingCredits"] == pytest.approx(secondary * 0.75)
 
 
 @pytest.mark.asyncio
@@ -1088,3 +1089,89 @@ async def test_dashboard_overview_exposes_zero_previous_window_totals_when_full_
             "costUsd": 0.0,
         },
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "plan,offset,monthly_current",
+    [("promax", -60, True), ("team", 5, True), ("free", 60, True), ("promax", 6, False), ("team", 60, False)],
+)
+async def test_dashboard_monthly_transition(async_client, db_setup, plan, offset, monthly_current):
+    now = utcnow().replace(microsecond=0)
+    transition = now - timedelta(minutes=10)
+    reset = int(naive_utc_to_epoch(now + timedelta(hours=2)))
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("change", "change@example.com", plan_type=plan))
+        usage = UsageRepository(session)
+        await usage.add_entry("change", 100, window="monthly", window_minutes=43800, recorded_at=transition)
+        for key, minutes in [("primary", 300), ("secondary", 10080)]:
+            for seconds, percent in [(-600, 5), (offset, 10)]:
+                await usage.add_entry(
+                    "change",
+                    percent,
+                    window=key,
+                    window_minutes=minutes,
+                    reset_at=reset,
+                    recorded_at=transition + timedelta(seconds=seconds),
+                )
+
+    overview = (await async_client.get("/api/dashboard/overview")).json()
+    summary = (await async_client.get("/api/usage/summary")).json()
+    assert (summary["monthlyWindow"] is not None) == monthly_current
+    assert (overview["accounts"][0]["usage"]["monthlyRemainingPercent"] is not None) == monthly_current
+    for key, capacity in [
+        ("primary", 1500 if plan == "promax" else 225),
+        ("secondary", 50400 if plan == "promax" else 7560),
+    ]:
+        window = (await async_client.get(f"/api/usage/window?window={key}")).json()
+        assert window == overview["windows"][key]
+        assert window["accounts"][0]["remainingPercentAvg"] == (None if monthly_current else 90)
+        for totals in (summary, overview["summary"]):
+            assert totals[key + "Window"]["capacityCredits"] == (0 if monthly_current else capacity)
+            assert totals[key + "Window"]["remainingCredits"] == (0 if monthly_current else capacity * 0.9)
+
+    # Even when ordinary usage resumes, only one sample belongs to the new period.
+    projections = (await async_client.get("/api/dashboard/projections")).json()
+    assert projections["depletionPrimary"] is None
+    assert projections["depletionSecondary"] is None
+    if monthly_current:
+        return
+
+    async with SessionLocal() as session:
+        for key, minutes in [("primary", 300), ("secondary", 10080)]:
+            await UsageRepository(session).add_entry(
+                "change", 20, window=key, window_minutes=minutes, reset_at=reset, recorded_at=now
+            )
+    projections = (await async_client.get("/api/dashboard/projections")).json()
+    assert projections["depletionPrimary"] is not None
+    assert projections["depletionSecondary"] is not None
+
+
+@pytest.mark.asyncio
+async def test_dashboard_monthly_excludes_only_replaced_weekly_stream(async_client, db_setup, monkeypatch):
+    from app.modules.dashboard.repository import DashboardRepository
+
+    now = utcnow().replace(microsecond=0)
+    async with SessionLocal() as session:
+        accounts = AccountsRepository(session)
+        usage = UsageRepository(session)
+        for key, plan in [("monthly", "promax"), ("weekly", "team")]:
+            await accounts.upsert(_make_account(key, f"{key}@example.com", plan_type=plan))
+            await usage.add_entry(
+                key, 10, window="primary", window_minutes=10080, recorded_at=now - timedelta(minutes=1)
+            )
+        await usage.add_entry("monthly", 100, window="monthly", window_minutes=43800, recorded_at=now)
+
+    fetched = []
+    bulk_history = DashboardRepository.bulk_usage_history_since
+
+    async def record_history(self, account_ids, window, since):
+        fetched.append((account_ids, window))
+        return await bulk_history(self, account_ids, window, since)
+
+    monkeypatch.setattr(DashboardRepository, "bulk_usage_history_since", record_history)
+    overview = (await async_client.get("/api/dashboard/overview")).json()
+    assert overview["summary"]["secondaryWindow"]["capacityCredits"] == 7560
+    assert overview["summary"]["secondaryWindow"]["remainingCredits"] == 6804
+    assert (await async_client.get("/api/dashboard/projections")).status_code == 200
+    assert fetched == [(["weekly"], "primary")]

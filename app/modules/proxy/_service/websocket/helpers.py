@@ -10,6 +10,7 @@ from typing import Any, cast
 
 import anyio
 
+from app.core.balancer.types import UpstreamError
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.http import lease_http_session as lease_http_session  # noqa: F401
@@ -40,12 +41,13 @@ from app.core.errors import (
     PREVIOUS_RESPONSE_STALE_CODE,
     PREVIOUS_RESPONSE_STALE_MESSAGE,
     PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
+    OpenAIErrorDetail,
     OpenAIErrorEnvelope,
     openai_error,
     previous_response_stream_incomplete_error,
     response_failed_event,
 )
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, ProxyReasoningEffortNotAllowed
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import (
@@ -329,6 +331,7 @@ from app.modules.proxy.durable_bridge_coordinator import (
 from app.modules.proxy.helpers import (
     _normalize_error_code,
     _parse_openai_error,
+    _upstream_error_from_openai,
     is_pre_acceptance_model_rejection,
     is_upstream_model_capacity_error,
     is_upstream_usage_limit_rejection,
@@ -543,20 +546,28 @@ def _websocket_client_previous_response_full_resend_is_retry_safe(
         return False
     if not _websocket_input_items_are_self_contained_fresh_replay(input_items):
         return False
+    # A self-contained tool bundle can still be only the latest delta.
     if (
-        continuity_state is not None
-        and continuity_state.last_completed_response_id == previous_response_id
-        and (
-            continuity_state.last_completed_input_count > 0
-            or continuity_state.last_completed_input_prefix_fingerprint is not None
-        )
+        continuity_state is None
+        or continuity_state.last_completed_response_id != previous_response_id
+        or not continuity_state.last_completed_input_covers_context
     ):
-        return _facade()._input_prefix_matches_stored_context(
-            input_value,
-            stored_count=continuity_state.last_completed_input_count,
-            stored_fingerprint=continuity_state.last_completed_input_prefix_fingerprint,
-        )
-    return True
+        return False
+    return _facade()._input_prefix_matches_stored_context(
+        input_value,
+        stored_count=continuity_state.last_completed_input_count,
+        stored_fingerprint=continuity_state.last_completed_input_prefix_fingerprint,
+    )
+
+
+def _retire_websocket_continuity_anchor(continuity_state: _WebSocketContinuityState) -> None:
+    continuity_state.last_completed_connection_id = None
+    continuity_state.last_completed_input_covers_context = False
+    continuity_state.last_completed_response_id = None
+    continuity_state.last_completed_input_count = 0
+    continuity_state.last_completed_input_prefix_fingerprint = None
+    continuity_state.last_pending_function_call_ids = []
+    continuity_state.last_pending_tool_call_types = {}
 
 
 def _record_websocket_continuity_completion(
@@ -566,11 +577,7 @@ def _record_websocket_continuity_completion(
     response_id: str | None,
 ) -> None:
     if response_id is None:
-        continuity_state.last_completed_response_id = None
-        continuity_state.last_completed_input_count = 0
-        continuity_state.last_completed_input_prefix_fingerprint = None
-        continuity_state.last_pending_function_call_ids = []
-        continuity_state.last_pending_tool_call_types = {}
+        _retire_websocket_continuity_anchor(continuity_state)
         return
     # Record the completed response id and pending tool-call metadata
     # regardless of input shape (string inputs leave ``input_item_count`` at
@@ -579,6 +586,7 @@ def _record_websocket_continuity_completion(
     # meaningful for fingerprinted list inputs, so the count/fingerprint pair
     # is cleared rather than left stale when the completed turn cannot
     # provide one.
+    continuity_state.last_completed_input_covers_context = request_state.input_covers_anchor_context
     continuity_state.last_completed_response_id = response_id
     if request_state.input_item_count > 0 and request_state.input_full_fingerprint is not None:
         continuity_state.last_completed_input_count = request_state.input_item_count
@@ -1069,6 +1077,7 @@ async def _websocket_full_resend_conflicts_with_visible_pending(
 
 
 def _refresh_websocket_request_input_fingerprint_from_text(request_state: _WebSocketRequestState) -> None:
+    request_state.input_covers_anchor_context = False
     if not request_state.request_text:
         request_state.input_item_count = 0
         request_state.input_full_fingerprint = None
@@ -1083,6 +1092,9 @@ def _refresh_websocket_request_input_fingerprint_from_text(request_state: _WebSo
         request_state.input_item_count = 0
         request_state.input_full_fingerprint = None
         return
+    request_state.input_covers_anchor_context = not payload.get("previous_response_id") and not payload.get(
+        "conversation"
+    )
     input_items = payload.get("input")
     if not isinstance(input_items, list):
         request_state.input_item_count = 0
@@ -1108,6 +1120,15 @@ def _websocket_top_level_error_payload(payload: dict[str, JsonValue]) -> dict[st
         if isinstance(value, str | int | float) and not isinstance(value, bool):
             error[metadata_field] = value
     return error or None
+
+
+def _websocket_event_upstream_error(event_type: str | None, payload: dict[str, JsonValue] | None) -> UpstreamError:
+    """Preserve reset evidence when a retry records the upstream account's health."""
+    error = _websocket_event_error_payload(event_type, payload)
+    detail = cast(OpenAIErrorDetail, error or {})
+    upstream_error = _upstream_error_from_openai(_parse_openai_error({"error": detail}))
+    upstream_error["message"] = _websocket_event_error_message(event_type, payload) or "Upstream error"
+    return upstream_error
 
 
 def _websocket_event_error_payload(
@@ -1757,10 +1778,10 @@ def _is_websocket_response_create(payload: dict[str, JsonValue]) -> bool:
 
 
 def _app_error_to_websocket_event(exc: AppError) -> dict[str, JsonValue]:
-    return _wrapped_websocket_error_event(
-        exc.status_code,
-        openai_error(exc.code, exc.message, error_type=getattr(exc, "error_type", "server_error")),
-    )
+    envelope = openai_error(exc.code, exc.message, error_type=getattr(exc, "error_type", "server_error"))
+    if isinstance(exc, ProxyReasoningEffortNotAllowed):
+        envelope["error"]["param"] = exc.param
+    return _wrapped_websocket_error_event(exc.status_code, envelope)
 
 
 def _wrapped_websocket_error_event(

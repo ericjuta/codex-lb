@@ -395,6 +395,8 @@ def _coerce_str(value: JsonValue) -> str | None:
 
 
 def _coerce_number(value: JsonValue) -> int | float | None:
+    if isinstance(value, bool):
+        return None
     if isinstance(value, (int, float)):
         return value
     if isinstance(value, str):

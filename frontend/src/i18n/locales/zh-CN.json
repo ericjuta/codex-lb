@@ -135,6 +135,12 @@
         "label": "账户消耗预测",
         "description": "在仪表盘上显示账户等效预测卡片。",
         "ariaLabel": "显示账户消耗预测"
+      },
+      "dashboardDisplay": {
+        "label": "仪表盘活动视图",
+        "description": "选择显示在使用量环形图旁边的视图。",
+        "weeklyPace": "每周积分节奏",
+        "requestHeatmap": "请求活动热力图"
       }
     },
     "routing": {
@@ -409,5 +415,21 @@
     "notFoundDescription": "请求的仪表盘页面不存在或已移动。",
     "notFoundTitle": "找不到页面",
     "reload": "重新加载页面"
+  },
+  "dashboard": {
+    "requestActivity": {
+      "title": "请求活动",
+      "error": "请求活动暂不可用。",
+      "tooltip": "{{date}} · {{count}} 次请求",
+      "tooltip_one": "{{date}} · {{count}} 次请求",
+      "less": "少",
+      "more": "多"
+    }
+  },
+  "accounts": {
+    "list": {
+      "allPlans": "全部套餐",
+      "planFilterAria": "按套餐筛选账户"
+    }
   }
 }

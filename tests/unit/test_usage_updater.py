@@ -1687,7 +1687,8 @@ async def test_usage_refresh_recovers_quota_exceeded_free_weekly_account(monkeyp
 
 
 @pytest.mark.asyncio
-async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(monkeypatch) -> None:
+@pytest.mark.parametrize("plan_type,minutes", [("free", 43200), ("team", 43800)])
+async def test_usage_refresh_stores_monthly_window_without_secondary_remap(monkeypatch, plan_type, minutes) -> None:
     monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.config.settings import get_settings
 
@@ -1701,7 +1702,7 @@ async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(
                     "primary_window": {
                         "used_percent": 24.0,
                         "reset_at": 1735689600,
-                        "limit_window_seconds": 2592000,
+                        "limit_window_seconds": minutes * 60,
                     },
                     "secondary_window": None,
                 },
@@ -1716,13 +1717,14 @@ async def test_usage_refresh_stores_free_monthly_window_without_secondary_remap(
     updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
     account = _make_account("acc_free_monthly", "workspace_shared")
     account.status = AccountStatus.QUOTA_EXCEEDED
-    account.plan_type = "free"
+    account.plan_type = plan_type
     accounts_repo.accounts_by_id[account.id] = account
 
     await updater.refresh_accounts([account], latest_usage={})
 
     assert [entry.window for entry in usage_repo.entries] == ["monthly"]
     monthly_entry = usage_repo.entries[0]
+    assert monthly_entry.window_minutes == minutes
     assert monthly_entry.credits_has is True
     assert monthly_entry.credits_unlimited is False
     assert monthly_entry.credits_balance == 17.25
@@ -1984,9 +1986,10 @@ async def test_usage_refresh_skips_workspace_account_when_payload_omits_workspac
 
 
 @pytest.mark.asyncio
-async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeypatch) -> None:
-    """Regression for #1086: a Plus -> Pro upgrade on a workspace-less account
-    must be persisted instead of being skipped as an identity mismatch."""
+@pytest.mark.parametrize(
+    "previous,reported", [("plus", "pro"), ("team", "self_serve_business_prolite"), ("pro", "promax")]
+)
+async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeypatch, previous, reported) -> None:
     monkeypatch.setenv("CODEX_LB_USAGE_REFRESH_ENABLED", "true")
     from app.core.config.settings import get_settings
 
@@ -1996,7 +1999,7 @@ async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeyp
         del access_token, account_id
         return UsagePayload.model_validate(
             {
-                "plan_type": "pro",
+                "plan_type": reported,
                 "rate_limit": {
                     "primary_window": {
                         "used_percent": 10.0,
@@ -2014,13 +2017,14 @@ async def test_usage_refresh_applies_paid_plan_upgrade_without_workspace(monkeyp
     updater = UsageUpdater(usage_repo, accounts_repo=accounts_repo)
     account = _make_account("acc_personal_upgrade", "upstream_user", email="same@example.com")
     account.workspace_id = None
-    account.plan_type = "plus"
+    account.plan_type = previous
     accounts_repo.accounts_by_id[account.id] = account
 
     await updater.refresh_accounts([account], latest_usage={})
 
     assert usage_repo.entries != []
-    assert account.plan_type == "pro"
+    assert account.plan_type == reported
+    assert accounts_repo.token_updates[0]["plan_type"] == reported
     assert account.workspace_id is None
 
 

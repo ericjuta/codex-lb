@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy.exc import OperationalError
+
+from app.core.socket_peer import _capture_raw_socket_peer
 
 pytestmark = pytest.mark.unit
 
@@ -341,21 +342,25 @@ async def test_health_ready_fails_when_bridge_durable_schema_is_not_ready():
     assert exc_info.value.detail == "Service bridge durable schema is not ready"
 
 
+def _drain_request(host: str, proxy_service: object = None) -> Request:
+    app = SimpleNamespace(state=SimpleNamespace(proxy_service=proxy_service))
+    request = Request({"type": "http", "client": (host, 50000), "app": app})
+    _capture_raw_socket_peer(request.scope)
+    return request
+
+
 @pytest.mark.asyncio
 async def test_internal_drain_start_sets_draining_and_marks_bridge_sessions():
     from app.modules.health.api import start_internal_drain
 
     proxy_service = SimpleNamespace(mark_http_bridge_draining=AsyncMock())
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=proxy_service)),
-    )
+    request = _drain_request("127.0.0.1", proxy_service)
 
     with (
         patch("app.core.shutdown.set_bridge_drain_active") as set_bridge_drain_active,
         patch("app.core.shutdown.set_draining") as set_draining,
     ):
-        response = await start_internal_drain(cast(Any, request))
+        response = await start_internal_drain(request)
 
     set_bridge_drain_active.assert_called_once_with(True)
     set_draining.assert_called_once_with(True)
@@ -368,13 +373,10 @@ async def test_internal_drain_start_sets_draining_and_marks_bridge_sessions():
 async def test_internal_drain_start_rejects_non_loopback_clients():
     from app.modules.health.api import start_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="8.8.8.8"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("8.8.8.8")
 
     with pytest.raises(HTTPException) as exc_info:
-        await start_internal_drain(cast(Any, request))
+        await start_internal_drain(request)
 
     assert exc_info.value.status_code == 403
 
@@ -383,13 +385,13 @@ async def test_internal_drain_start_rejects_non_loopback_clients():
 async def test_internal_drain_stop_clears_draining_flags():
     from app.modules.health.api import stop_internal_drain
 
-    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    request = _drain_request("127.0.0.1")
 
     with (
         patch("app.core.shutdown.set_bridge_drain_active") as set_bridge_drain_active,
         patch("app.core.shutdown.set_draining") as set_draining,
     ):
-        response = await stop_internal_drain(cast(Any, request))
+        response = await stop_internal_drain(request)
 
     set_draining.assert_called_once_with(False)
     set_bridge_drain_active.assert_called_once_with(False)
@@ -401,10 +403,10 @@ async def test_internal_drain_stop_clears_draining_flags():
 async def test_internal_drain_stop_rejects_non_loopback_clients():
     from app.modules.health.api import stop_internal_drain
 
-    request = SimpleNamespace(client=SimpleNamespace(host="8.8.8.8"))
+    request = _drain_request("8.8.8.8")
 
     with pytest.raises(HTTPException) as exc_info:
-        await stop_internal_drain(cast(Any, request))
+        await stop_internal_drain(request)
 
     assert exc_info.value.status_code == 403
 
@@ -413,13 +415,10 @@ async def test_internal_drain_stop_rejects_non_loopback_clients():
 async def test_internal_drain_start_rejects_private_network_clients():
     from app.modules.health.api import start_internal_drain
 
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="10.42.0.12"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=None)),
-    )
+    request = _drain_request("10.42.0.12")
 
     with pytest.raises(HTTPException) as exc_info:
-        await start_internal_drain(cast(Any, request))
+        await start_internal_drain(request)
 
     assert exc_info.value.status_code == 403
 
@@ -428,14 +427,14 @@ async def test_internal_drain_start_rejects_private_network_clients():
 async def test_internal_drain_status_reports_shutdown_state():
     from app.modules.health.api import internal_drain_status
 
-    request = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+    request = _drain_request("127.0.0.1")
 
     with (
         patch("app.core.shutdown.is_draining", return_value=True),
         patch("app.core.shutdown.is_bridge_drain_active", return_value=True),
         patch("app.core.shutdown.get_in_flight", return_value=2),
     ):
-        response = await internal_drain_status(cast(Any, request))
+        response = await internal_drain_status(request)
 
     assert response.status == "ok"
     assert response.checks == {
@@ -461,17 +460,14 @@ async def test_internal_drain_status_reports_bridge_activity():
             }
         )
     )
-    request = SimpleNamespace(
-        client=SimpleNamespace(host="127.0.0.1"),
-        app=SimpleNamespace(state=SimpleNamespace(proxy_service=proxy_service)),
-    )
+    request = _drain_request("127.0.0.1", proxy_service)
 
     with (
         patch("app.core.shutdown.is_draining", return_value=False),
         patch("app.core.shutdown.is_bridge_drain_active", return_value=False),
         patch("app.core.shutdown.get_in_flight", return_value=0),
     ):
-        response = await internal_drain_status(cast(Any, request))
+        response = await internal_drain_status(request)
 
     assert response.checks is not None
     assert response.checks["http_bridge_live_sessions"] == "2"
@@ -485,9 +481,9 @@ async def test_internal_drain_status_reports_bridge_activity():
 async def test_internal_drain_status_rejects_non_loopback_clients():
     from app.modules.health.api import internal_drain_status
 
-    request = SimpleNamespace(client=SimpleNamespace(host="8.8.8.8"))
+    request = _drain_request("8.8.8.8")
 
     with pytest.raises(HTTPException) as exc_info:
-        await internal_drain_status(cast(Any, request))
+        await internal_drain_status(request)
 
     assert exc_info.value.status_code == 403

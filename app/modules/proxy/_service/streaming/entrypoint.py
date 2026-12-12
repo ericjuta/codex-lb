@@ -7,6 +7,7 @@ from app.core.openai.requests import ResponsesRequest
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
 from app.modules.proxy._service.observability import _maybe_log_proxy_request_payload
 from app.modules.proxy._service.streaming.protocol import _StreamingServiceProtocol
+from app.modules.proxy._service.support import _LocalStreamReservation
 
 _REQUEST_TRANSPORT_HTTP = "http"
 
@@ -26,6 +27,7 @@ class _StreamingEntrypointMixin:
         openai_cache_affinity: bool = False,
         api_key: ApiKeyData | None = None,
         api_key_reservation: ApiKeyUsageReservationData | None = None,
+        local_reservation: _LocalStreamReservation | None = None,
         suppress_text_done_events: bool = False,
         request_transport: str = _REQUEST_TRANSPORT_HTTP,
         client_ip: str | None = None,
@@ -42,6 +44,7 @@ class _StreamingEntrypointMixin:
             openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=api_key_reservation,
+            local_reservation=local_reservation,
             suppress_text_done_events=suppress_text_done_events,
             request_transport=request_transport,
             client_ip=client_ip,

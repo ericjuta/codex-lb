@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from app.core.config.settings import get_settings
 from app.core.errors import OpenAIErrorEnvelope, openai_error
-from app.core.exceptions import ContextWindowExceededError, ProxyModelNotAllowed
+from app.core.exceptions import ContextWindowExceededError, ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import ModelRegistry, get_model_registry
 from app.core.openai.requests import (
@@ -175,6 +175,43 @@ def enforce_context_window(
     )
 
 
+def _configuration_update_efforts(input_value: JsonValue) -> list[str]:
+    efforts: list[str] = []
+    if not is_json_list(input_value):
+        return efforts
+    for item in input_value:
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        reasoning = item.get("reasoning")
+        if not is_json_mapping(reasoning):
+            continue
+        effort = reasoning.get("effort")
+        if isinstance(effort, str) and effort.strip():
+            efforts.append(effort.strip().lower())
+    return efforts
+
+
+def retain_configuration_update_effort(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    """Reconstruct private policy state before owner-forwarded input is trimmed."""
+    if payload._codex_lb_configuration_update_effort is None:
+        efforts = _configuration_update_efforts(payload.input)
+        if efforts:
+            payload._codex_lb_configuration_update_effort = efforts[-1]
+    return payload._codex_lb_configuration_update_effort
+
+
+def client_reasoning_effort_for_log(payload: ResponsesRequest | ResponsesCompactRequest) -> str | None:
+    effort = retain_configuration_update_effort(payload)
+    if effort is None:
+        return payload.reasoning.effort if payload.reasoning else None
+    # Report the Codex client-plane alias in wire form without changing the item.
+    if effort == "ultra":
+        return "max"
+    if effort in _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS:
+        return _DEFAULT_REASONING_EFFORT_FALLBACK
+    return effort
+
+
 def apply_api_key_enforcement(
     payload: ResponsesRequest | ResponsesCompactRequest,
     api_key: ApiKeyData | None,
@@ -189,9 +226,12 @@ def apply_api_key_enforcement(
     ``priority``).
     """
     normalize_upstream_model_alias(payload)
+    update_efforts = _configuration_update_efforts(payload.input)
+    if update_efforts:
+        payload._codex_lb_configuration_update_effort = update_efforts[-1]
 
     if api_key is None:
-        normalize_unsupported_reasoning_effort(payload)
+        normalize_unsupported_reasoning_effort(payload, registry=registry)
         return False
 
     if api_key.enforced_model:
@@ -220,6 +260,13 @@ def apply_api_key_enforcement(
             )
 
     if api_key.enforced_reasoning_effort is not None:
+        # Items apply after the request-level field upstream. An earlier
+        # conflict is not made safe by a later matching selection.
+        enforced = api_key.enforced_reasoning_effort.strip().lower()
+        if any(effort != enforced for effort in update_efforts):
+            raise ProxyReasoningEffortNotAllowed(
+                f"A configuration update conflicts with this API key's enforced reasoning effort '{enforced}'"
+            )
         requested_effort = payload.reasoning.effort if payload.reasoning else None
         if payload.reasoning is None:
             payload.reasoning = ResponsesReasoning(effort=api_key.enforced_reasoning_effort)
@@ -234,7 +281,7 @@ def apply_api_key_enforcement(
                 api_key.enforced_reasoning_effort,
             )
 
-    normalize_unsupported_reasoning_effort(payload)
+    normalize_unsupported_reasoning_effort(payload, registry=registry)
 
     service_tier_was_enforced = False
     if api_key.enforced_service_tier is not None:

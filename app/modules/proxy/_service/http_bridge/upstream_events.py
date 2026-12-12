@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
 from dataclasses import replace
 from typing import Any, TypeVar, cast
 
@@ -27,17 +29,22 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
-from app.core.clients.proxy_websocket import UpstreamWebSocketMessage, UpstreamWebSocketTransportError
+from app.core.clients.proxy_websocket import (
+    UpstreamWebSocketMessage,
+    UpstreamWebSocketTransportError,
+    is_upstream_message_too_big_close_code,
+)
 from app.core.errors import response_failed_event
-from app.core.openai.parsing import parse_sse_event, parse_sse_event_payload
+from app.core.openai.parsing import parse_sse_event_payload
 from app.core.types import JsonValue
 from app.core.usage.live_hub import publish_live_usage
 from app.core.usage.live_snapshots import EVENT_MARKER, parse_rate_limit_event_text
 from app.core.utils.request_id import reset_request_id, set_request_id
-from app.core.utils.sse import format_sse_event, parse_sse_data_json
+from app.core.utils.sse import format_sse_event
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
+from app.modules.proxy._service.api_key_usage import _record_retry_health
 from app.modules.proxy._service.compact import (
     _sticky_key_for_compact_request as _sticky_key_for_compact_request,
 )
@@ -114,6 +121,7 @@ from app.modules.proxy._service.support import (
     _ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS,
     _ACCOUNT_SELECTION_RECOVERY_HEARTBEAT_SECONDS,
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401,
+    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401,
     _account_capacity_wait_payload,
     _clear_websocket_precreated_replay_fallback,
@@ -159,6 +167,7 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
+from app.modules.proxy._service.websocket.helpers import _parse_websocket_payload, _websocket_event_upstream_error
 from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
 from app.modules.proxy.affinity import (
     _extract_model_class,
@@ -706,16 +715,24 @@ class _HTTPBridgeUpstreamEventsMixin:
                 retried = False
                 # A process-network receive failure follows a successful send;
                 # replay is not safe merely because output is not visible.
-                if message.error_code != "proxy_network_unavailable":
+                size_rejected = message.kind in {"close", "error"} and is_upstream_message_too_big_close_code(
+                    message.close_code
+                )
+                account_neutral = size_rejected or message.error_code == "proxy_network_unavailable"
+                if not account_neutral:
                     retried = await self._retry_http_bridge_precreated_request(session)
                 if retried:
                     continue
                 async with session.lifecycle_lock:
                     await self._fail_http_bridge_reader_and_maybe_retire(
                         session,
-                        error_code=message.error_code or "stream_incomplete",
-                        error_message=_upstream_websocket_disconnect_message(message),
-                        penalize_account=message.error_code != "proxy_network_unavailable",
+                        error_code="payload_too_large" if size_rejected else message.error_code or "stream_incomplete",
+                        error_message=(
+                            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
+                            if size_rejected
+                            else _upstream_websocket_disconnect_message(message)
+                        ),
+                        penalize_account=not account_neutral,
                     )
                 break
         except asyncio.CancelledError:
@@ -757,10 +774,15 @@ class _HTTPBridgeUpstreamEventsMixin:
         session: "_HTTPBridgeSession",
         text: str,
     ) -> None:
+        observed_at = time.time()
         original_text = text
+        # WebSocket frames are whole JSON documents, not SSE fields. Keep the
+        # original for archival, but relay pretty-printed frames on one line.
+        payload = _parse_websocket_payload(text)
+        if payload is not None and ("\n" in text or "\r" in text):
+            text = json.dumps(payload, separators=(",", ":"))
         event_block = f"data: {text}\n\n"
-        payload = parse_sse_data_json(event_block)
-        event = parse_sse_event(event_block)
+        event = parse_sse_event_payload(payload)
         event_type = _event_type_from_payload(event, payload)
         response_id = _websocket_response_id(event, payload)
         error_message = _websocket_event_error_message(event_type, payload)
@@ -1188,11 +1210,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                     status_request_state.response_id = None
             if status_request_state.propagate_http_errors:
                 _signal_http_bridge_capacity_startup_wait(status_request_state)
-            await self._handle_stream_error(
+            await _record_retry_health(
+                self,
+                status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
                 model=session.request_model,
+                observed_at=observed_at,
             )
             setattr(status_request_state, "account_health_error_handled", True)
             retry_consumer_attached = (
@@ -1255,11 +1280,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                         if _http_bridge_request_counts_against_queue(status_request_state):
                             session.queued_request_count = max(0, session.queued_request_count - 1)
         elif owner_pinned_quota_error is not None and not is_previous_response_not_found_event:
-            await self._handle_stream_error(
+            await _record_retry_health(
+                self,
+                status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 owner_pinned_quota_error,
                 model=session.request_model,
+                observed_at=observed_at,
             )
             if status_request_state is not None:
                 setattr(status_request_state, "account_health_error_handled", True)
@@ -1382,11 +1410,14 @@ class _HTTPBridgeUpstreamEventsMixin:
             and retry_error_code != _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
             and not is_previous_response_not_found_event
         ):
-            await self._handle_stream_error(
+            await _record_retry_health(
+                self,
+                status_request_state,
                 session.account,
-                {"message": retry_error_message or "Upstream error"},
+                _websocket_event_upstream_error(event_type, payload),
                 retry_error_code,
                 model=session.request_model,
+                observed_at=observed_at,
             )
             if status_request_state is not None:
                 setattr(status_request_state, "account_health_error_handled", True)

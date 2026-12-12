@@ -654,3 +654,35 @@ def test_firewall_cache_singleton_reflects_configured_ttl(monkeypatch: pytest.Mo
     finally:
         reset_firewall_ip_cache_for_testing()
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_routing_refresh_counts_all_statuses_before_account_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.modules.proxy.load_balancer as module
+
+    counts: dict[str, int] = {}
+
+    class Gauge:
+        def labels(self, *, status: str) -> SimpleNamespace:
+            return SimpleNamespace(set=lambda count: counts.update({status: count}))
+
+    monkeypatch.setattr(module, "PROMETHEUS_AVAILABLE", True)
+    monkeypatch.setattr(module, "accounts_total", Gauge())
+    accounts = [Account(id="a", status=AccountStatus.ACTIVE), Account(id="b", status=AccountStatus.PAUSED)]
+    repos = SimpleNamespace(
+        accounts=SimpleNamespace(list_accounts=AsyncMock(return_value=accounts)),
+        usage=SimpleNamespace(latest_by_account=AsyncMock(return_value={})),
+    )
+
+    @asynccontextmanager
+    async def factory() -> AsyncIterator[SimpleNamespace]:
+        yield repos
+
+    balancer = LoadBalancer(cast(ProxyRepoFactory, factory))
+    await balancer._load_selection_inputs(model=None, account_ids=["a"])
+    assert counts == {s.value: int(s in {AccountStatus.ACTIVE, AccountStatus.PAUSED}) for s in AccountStatus}
+    accounts[1].status = AccountStatus.ACTIVE
+    get_account_selection_cache().invalidate()
+    await balancer._load_selection_inputs(model=None, account_ids=["a"])
+    assert counts["active"] == 2
+    assert counts["paused"] == 0

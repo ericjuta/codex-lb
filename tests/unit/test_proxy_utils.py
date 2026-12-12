@@ -31,6 +31,7 @@ from websockets.frames import Close
 
 import app.core.clients.proxy as proxy_module
 import app.core.resilience.network_recovery as network_recovery_module
+from app.core.balancer.types import UpstreamError
 from app.core.clients.codex_continuation import CodexContinuationConfig
 from app.core.clients.proxy import _build_upstream_compact_headers, _build_upstream_headers, filter_inbound_headers
 from app.core.clients.proxy_websocket import (
@@ -18200,7 +18201,7 @@ async def test_websocket_lite_incremental_requires_previous_response_linkage(
 
 
 @pytest.mark.asyncio
-async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
+async def test_websocket_lite_unknown_anchor_has_no_fresh_replay(monkeypatch):
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     api_key = ApiKeyData(
         id="key_ws_lite_replay",
@@ -18261,15 +18262,10 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
     trusted_payload = json.loads(trusted.text_data)
     assert trusted_payload["client_metadata"][marker] == "true"
     assert trusted_payload["reasoning"] == {"context": "all_turns", "effort": "high"}
-    assert trusted.request_state.fresh_upstream_request_is_retry_safe
-    assert trusted.request_state.fresh_upstream_request_text is not None
-    replay_payload = json.loads(trusted.request_state.fresh_upstream_request_text)
-    assert "previous_response_id" not in replay_payload
-    assert replay_payload["input"] == trusted_payload["input"]
-    assert replay_payload["client_metadata"] == {"keep": "yes"}
-    assert replay_payload["reasoning"] == {"context": "last_turn", "effort": "high"}
-    # The marker-stripped fresh body is non-Lite, so swapping to it for a
-    # transparent replay must also clear the Lite acceptance flag.
+    # The user-only delta after an accepted prewarm does not restate
+    # the prewarm's context, so it must never be replayed without its anchor.
+    assert trusted.request_state.fresh_upstream_request_is_retry_safe is False
+    assert trusted.request_state.fresh_upstream_request_text is None
     assert trusted.request_state.responses_lite_model == "gpt-5.6-sol"
     assert trusted.request_state.fresh_upstream_request_responses_lite_model is None
 
@@ -18309,16 +18305,10 @@ async def test_websocket_lite_fresh_replay_strips_trusted_marker(monkeypatch):
         "summary": "auto",
         "vendor_hint": 9,
     }
-    assert body_lite.request_state.fresh_upstream_request_text is not None
-    body_lite_replay = json.loads(body_lite.request_state.fresh_upstream_request_text)
-    assert "previous_response_id" not in body_lite_replay
-    assert body_lite_replay["client_metadata"][marker] == "true"
-    assert body_lite_replay["reasoning"] == {
-        "context": "all_turns",
-        "summary": "auto",
-        "vendor_hint": 9,
-    }
-    assert body_lite.request_state.fresh_upstream_request_responses_lite_model == "gpt-5.6-sol"
+    # An anchor this connection never completed is not replayed
+    # anchorless, even when the body carries the Lite tool bundle.
+    assert body_lite.request_state.fresh_upstream_request_is_retry_safe is False
+    assert body_lite.request_state.fresh_upstream_request_text is None
 
 
 @pytest.mark.asyncio
@@ -18374,7 +18364,11 @@ async def test_prepare_websocket_response_create_request_does_not_infer_previous
 
 
 @pytest.mark.asyncio
-async def test_prepare_websocket_response_create_request_injects_anchor_for_codex_session_full_replay(monkeypatch):
+@pytest.mark.parametrize("covered", [True, False])
+async def test_prepare_websocket_response_create_request_injects_anchor_for_codex_session_full_replay(
+    monkeypatch,
+    covered: bool,
+):
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
     reserve_usage = AsyncMock(return_value=None)
@@ -18408,9 +18402,15 @@ async def test_prepare_websocket_response_create_request_injects_anchor_for_code
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=len(historical_input),
         last_completed_response_id="resp_completed_anchor",
+        last_completed_input_covers_context=covered,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
     )
 
+    def complete_another_turn(*args, **kwargs):
+        continuity_state.last_completed_input_covers_context = not covered
+        continuity_state.last_completed_response_id = "resp_later"
+
+    reserve_usage.side_effect = complete_another_turn
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
     monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
     monkeypatch.setattr(service, "_refresh_websocket_api_key_policy", AsyncMock(return_value=api_key))
@@ -18442,7 +18442,11 @@ async def test_prepare_websocket_response_create_request_injects_anchor_for_code
     assert prepared.request_state.input_full_fingerprint == proxy_service._fingerprint_input_items(
         [*historical_input, new_input]
     )
-    assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
+    assert prepared.request_state.input_covers_anchor_context is covered
+    assert prepared.request_state.fresh_upstream_request_is_retry_safe is covered
+    if not covered:
+        assert prepared.request_state.fresh_upstream_request_text is None
+        return
     assert prepared.request_state.fresh_upstream_request_text is not None
     fresh_payload = json.loads(prepared.request_state.fresh_upstream_request_text)
     assert "previous_response_id" not in fresh_payload
@@ -18514,6 +18518,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_injected_anch
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=len(historical_input),
         last_completed_response_id="resp_completed_tool_search_anchor",
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
     )
 
@@ -18675,6 +18680,7 @@ async def test_prepare_websocket_response_create_request_skips_anchor_when_delta
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=len(historical_input),
         last_completed_response_id="resp_completed_anchor",
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
     )
 
@@ -18741,6 +18747,7 @@ async def test_prepare_websocket_response_create_request_does_not_fresh_retry_in
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=len(historical_input),
         last_completed_response_id="resp_completed_anchor",
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(historical_input),
     )
 
@@ -18809,6 +18816,7 @@ async def test_prepare_websocket_response_create_request_captures_client_full_re
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(full_resend_input[:1]),
+        last_completed_input_covers_context=True,
     )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
@@ -18893,6 +18901,7 @@ async def test_prepare_websocket_response_create_request_keeps_full_fresh_retry_
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([function_call]),
     )
 
@@ -18998,7 +19007,12 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     next_input = cast(JsonValue, {"role": "user", "content": [{"type": "input_text", "text": "continue"}]})
     full_resend_input: list[JsonValue] = [tool_search_call, tool_search_output, next_input]
     replay_safe_full_resend_input = [expected_tool_search_call, expected_tool_search_output, next_input]
-    continuity_state = proxy_service._WebSocketContinuityState()
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_response_id="resp_search",
+        last_completed_input_count=1,
+        last_completed_input_covers_context=True,
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items([tool_search_call]),
+    )
 
     monkeypatch.setattr(proxy_service, "get_settings", lambda: Settings())
     monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve_usage)
@@ -19010,7 +19024,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
             {
                 "type": "response.create",
                 "model": "gpt-5.1",
-                "previous_response_id": "resp_untracked",
+                "previous_response_id": "resp_search",
                 "input": full_resend_input,
             },
         ),
@@ -19024,7 +19038,7 @@ async def test_prepare_websocket_response_create_request_sanitizes_tool_search_i
     )
 
     upstream_payload = json.loads(prepared.text_data)
-    assert upstream_payload["previous_response_id"] == "resp_untracked"
+    assert upstream_payload["previous_response_id"] == "resp_search"
     assert upstream_payload["input"] == full_resend_input
     assert prepared.request_state.fresh_upstream_request_is_retry_safe is True
     assert prepared.request_state.fresh_upstream_request_text is not None
@@ -19100,12 +19114,41 @@ async def test_prepare_websocket_response_create_request_does_not_fresh_retry_to
     assert prepared.request_state.fresh_upstream_request_text is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("covered", [True, False, None])
+async def test_websocket_replay_requires_persisted_coverage(covered: bool | None) -> None:
+    items: list[JsonValue] = [{"role": "user", "content": "first"}, {"role": "user", "content": "next"}]
+    original = proxy_service._WebSocketContinuityState(
+        last_completed_response_id="resp_saved",
+        last_completed_input_count=1,
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(items[:1]),
+        last_completed_input_covers_context=covered is True,
+    )
+    snapshot = original.to_persistable_dict()
+    if covered is None:
+        del snapshot["last_completed_input_covers_context"]
+    store = _WebsocketContinuityStoreRecorder()
+    store.rows[("codex-session-replay", "")] = snapshot
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder(), store))
+    restored = await service._websocket_continuity_state_for_request(
+        {"session_id": "codex-session-replay"}, api_key=None, codex_session_affinity=True
+    )
+    assert restored.last_completed_response_id == "resp_saved"
+    for anchor in ("resp_saved", "resp_unknown"):
+        assert proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
+            previous_response_id=anchor, input_value=items, continuity_state=restored
+        ) is (covered is True and anchor == "resp_saved")
+    snapshot["last_completed_input_covers_context"] = "true"
+    assert not restored.apply_persisted_dict(snapshot)
+
+
 def test_websocket_client_previous_response_full_resend_retry_requires_matching_prefix() -> None:
     stored_prefix: list[JsonValue] = [{"role": "user", "content": [{"type": "input_text", "text": "old question"}]}]
     continuity_state = proxy_service._WebSocketContinuityState(
         last_completed_input_count=1,
         last_completed_response_id="resp_client_anchor",
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(stored_prefix),
+        last_completed_input_covers_context=True,
     )
     mismatched_full_resend: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "different question"}]},
@@ -19123,6 +19166,15 @@ def test_websocket_client_previous_response_full_resend_retry_requires_matching_
     )
 
 
+def _covered_websocket_prefix(items: list[JsonValue]) -> proxy_service._WebSocketContinuityState:
+    return proxy_service._WebSocketContinuityState(
+        last_completed_response_id="resp_client_anchor",
+        last_completed_input_count=1,
+        last_completed_input_covers_context=True,
+        last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(items[:1]),
+    )
+
+
 def test_websocket_client_previous_response_full_resend_retry_rejects_tool_output_delta() -> None:
     tool_output_delta: list[JsonValue] = [
         {"type": "function_call_output", "call_id": "call_a", "output": "ok"},
@@ -19133,7 +19185,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_tool_outpu
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=tool_output_delta,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(tool_output_delta),
         )
         is False
     )
@@ -19149,7 +19201,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_output_bef
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=reordered_tool_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(reordered_tool_history),
         )
         is False
     )
@@ -19167,7 +19219,7 @@ def test_websocket_client_previous_response_full_resend_retry_allows_self_contai
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(self_contained_tool_history),
         )
         is True
     )
@@ -19195,7 +19247,7 @@ def test_websocket_client_previous_response_full_resend_retry_allows_tool_search
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=self_contained_tool_search_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(self_contained_tool_search_history),
         )
         is True
     )
@@ -19224,7 +19276,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_server_own
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=server_owned_tool_search_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(server_owned_tool_search_history),
         )
         is False
     )
@@ -19246,7 +19298,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_orphan_too
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=orphan_tool_search_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(orphan_tool_search_history),
         )
         is False
     )
@@ -19324,7 +19376,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_reused_too
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=duplicate_call_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(duplicate_call_history),
         )
         is False
     )
@@ -19332,7 +19384,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_reused_too
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=duplicate_output_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(duplicate_output_history),
         )
         is False
     )
@@ -19340,7 +19392,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_reused_too
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=unpaired_call_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(unpaired_call_history),
         )
         is False
     )
@@ -19368,7 +19420,7 @@ def test_websocket_client_previous_response_full_resend_retry_rejects_incomplete
         proxy_service._websocket_client_previous_response_full_resend_is_retry_safe(
             previous_response_id="resp_client_anchor",
             input_value=incomplete_tool_search_history,
-            continuity_state=None,
+            continuity_state=_covered_websocket_prefix(incomplete_tool_search_history),
         )
         is False
     )
@@ -22238,6 +22290,7 @@ async def test_process_upstream_websocket_completed_schedules_one_continuity_per
         started_at=0.0,
         response_id="resp_ws_persist",
         input_item_count=3,
+        input_covers_anchor_context=True,
         input_full_fingerprint="persist-fingerprint",
         pending_function_call_ids=["call_open"],
     )
@@ -22260,6 +22313,7 @@ async def test_process_upstream_websocket_completed_schedules_one_continuity_per
             "codex-session-persist",
             "",
             {
+                "last_completed_input_covers_context": True,
                 "last_completed_input_count": 3,
                 "last_completed_response_id": "resp_ws_persist",
                 "last_completed_input_prefix_fingerprint": "persist-fingerprint",
@@ -22401,6 +22455,7 @@ async def test_process_upstream_websocket_fold_terminal_persists_snapshot_with_a
             "codex-session-fold-persist",
             "",
             {
+                "last_completed_input_covers_context": False,
                 "last_completed_input_count": 2,
                 "last_completed_response_id": "resp_hidden",
                 "last_completed_input_prefix_fingerprint": "fold-fingerprint",
@@ -24381,6 +24436,40 @@ async def test_process_upstream_websocket_text_preserves_first_turn_missing_tool
     assert list(pending_requests) == [first_turn_request]
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        pytest.param(None, {"message": "Upstream error"}, id="missing-error"),
+        pytest.param(
+            {"type": "error", "error": {"message": "limit reached", "resets_at": True, "resets_in_seconds": False}},
+            {"message": "limit reached"},
+            id="boolean-reset-metadata-is-not-numeric",
+        ),
+        pytest.param(
+            {"type": "error", "code": "usage_limit_reached", "message": "  ", "resets_in_seconds": 14_555.5},
+            {"message": "Upstream error", "resets_in_seconds": 14_555.5},
+            id="flattened-error-without-message",
+        ),
+        pytest.param(
+            {
+                "type": "error",
+                "error": {"message": " limit reached ", "param": ["input"], "resets_at": 1_778_790_595},
+            },
+            {"message": "limit reached", "resets_at": 1_778_790_595},
+            id="malformed-param-keeps-valid-reset",
+        ),
+    ],
+)
+def test_websocket_event_upstream_error_preserves_metadata_across_error_shapes(
+    payload: dict[str, JsonValue] | None,
+    expected: UpstreamError,
+) -> None:
+    """Keep valid reset fields while tolerating absent or malformed error data."""
+    from app.modules.proxy._service.websocket.helpers import _websocket_event_upstream_error
+
+    assert _websocket_event_upstream_error("error", payload) == expected
+
+
 @pytest.mark.asyncio
 async def test_process_upstream_websocket_text_transparently_retries_precreated_usage_limit_failure(
     monkeypatch,
@@ -25819,6 +25908,7 @@ async def test_process_upstream_websocket_text_keeps_file_backed_verified_anchor
             "type": "invalid_request_error",
             "code": "usage_limit_reached",
             "message": "The usage limit has been reached",
+            "resets_in_seconds": 14_555,
         },
     }
 
@@ -25835,7 +25925,12 @@ async def test_process_upstream_websocket_text_keeps_file_backed_verified_anchor
 
     assert '"code":"upstream_unavailable"' in downstream_text
     assert "usage_limit_reached" not in downstream_text
-    handle_stream_error.assert_awaited_once()
+    handle_stream_error.assert_awaited_once_with(
+        account,
+        {"message": "The usage limit has been reached", "resets_in_seconds": 14_555},
+        "usage_limit_reached",
+        model=pending_request.model,
+    )
     finalize_request_state.assert_awaited_once()
     assert upstream_control.reconnect_requested is False
     assert upstream_control.suppress_downstream_event is False
@@ -26568,7 +26663,8 @@ async def test_stream_api_key_background_settlement_failure_falls_back_to_releas
 
 
 @pytest.mark.asyncio
-async def test_stream_with_retry_skips_release_after_settlement_transfers_on_cancel(monkeypatch):
+@pytest.mark.parametrize("through_api", [False, True])
+async def test_stream_with_retry_skips_release_after_settlement_transfers_on_cancel(monkeypatch, through_api: bool):
     settings = _make_proxy_settings(log_proxy_service_tier_trace=False)
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
@@ -26620,7 +26716,8 @@ async def test_stream_with_retry_skips_release_after_settlement_transfers_on_can
 
     release_unsettled = AsyncMock()
     monkeypatch.setattr(service, "_stream_once", fake_stream_once)
-    monkeypatch.setattr(service, "_settle_stream_api_key_usage", fake_settle)
+    settle = AsyncMock(side_effect=fake_settle)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle)
     monkeypatch.setattr(service, "_release_unsettled_stream_api_key_usage", release_unsettled)
 
     payload = ResponsesRequest.model_validate(
@@ -26632,20 +26729,35 @@ async def test_stream_with_retry_skips_release_after_settlement_transfers_on_can
         }
     )
 
+    api_release = AsyncMock()
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_api, "_release_reservation", api_release)
     with pytest.raises(asyncio.CancelledError):
-        async for _ in service._stream_with_retry(
-            payload,
-            {"session_id": "sid-stream-cancel-transfer"},
-            codex_session_affinity=False,
-            propagate_http_errors=False,
-            openai_cache_affinity=False,
-            api_key=api_key,
-            api_key_reservation=reservation,
-            suppress_text_done_events=False,
-            request_transport="http",
-        ):
-            pass
+        if through_api:
+            await proxy_api._stream_responses(
+                Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+                payload,
+                context=cast(proxy_api.ProxyContext, SimpleNamespace(service=service)),
+                api_key=api_key,
+                include_rate_limit_headers=False,
+            )
+        else:
+            async for _ in service._stream_with_retry(
+                payload,
+                {"session_id": "sid-stream-cancel-transfer"},
+                codex_session_affinity=False,
+                propagate_http_errors=False,
+                openai_cache_affinity=False,
+                api_key=api_key,
+                api_key_reservation=reservation,
+                suppress_text_done_events=False,
+                request_transport="http",
+            ):
+                pass
 
+    settle.assert_awaited_once()
+    api_release.assert_not_awaited()
     release_unsettled.assert_not_awaited()
 
 
@@ -29620,6 +29732,7 @@ async def test_pop_replayable_precreated_request_refreshes_fresh_replay_fingerpr
 
     assert replayed_request is pending_request
     assert pending_request.previous_response_id is None
+    assert pending_request.input_covers_anchor_context is True
     assert pending_request.input_item_count == len(fresh_input)
     assert pending_request.input_full_fingerprint == proxy_service._fingerprint_input_items(fresh_input)
 
@@ -32365,6 +32478,7 @@ async def test_stream_verified_fresh_replay_moves_off_owner_after_previsible_quo
     service._websocket_continuity_index[(session_id, None)] = proxy_service._WebSocketContinuityState(
         last_completed_response_id=previous_response_id,
         last_completed_input_count=len(initial_input),
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(initial_input),
     )
     selection_calls: list[dict[str, object]] = []
@@ -32442,6 +32556,7 @@ async def test_stream_verified_fresh_replay_moves_off_owner_after_refresh_connec
     service._websocket_continuity_index[(session_id, None)] = proxy_service._WebSocketContinuityState(
         last_completed_response_id=previous_response_id,
         last_completed_input_count=len(initial_input),
+        last_completed_input_covers_context=True,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(initial_input),
     )
     selection_calls: list[dict[str, object]] = []
@@ -32522,7 +32637,8 @@ async def test_stream_verified_fresh_replay_moves_off_owner_after_refresh_connec
     assert handle_stream_error.await_args.args[0] == owner_account
 
 
-def test_cross_transport_fresh_replay_requires_matching_ws_continuity_prefix():
+@pytest.mark.parametrize("covered", [True, False])
+def test_cross_transport_fresh_replay_requires_matching_ws_continuity_prefix(covered: bool):
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
     first_input: list[JsonValue] = [
         {"role": "user", "content": [{"type": "input_text", "text": "call echo"}]},
@@ -32541,6 +32657,7 @@ def test_cross_transport_fresh_replay_requires_matching_ws_continuity_prefix():
     service._websocket_continuity_index[("turn_generated_by_ws", None)] = proxy_service._WebSocketContinuityState(
         last_completed_response_id="resp_ws_owner",
         last_completed_input_count=len(first_input),
+        last_completed_input_covers_context=covered,
         last_completed_input_prefix_fingerprint=proxy_service._fingerprint_input_items(first_input),
     )
     payload = ResponsesRequest.model_validate(
@@ -32559,6 +32676,9 @@ def test_cross_transport_fresh_replay_requires_matching_ws_continuity_prefix():
         api_key=None,
     )
 
+    if not covered:
+        assert fresh is None
+        return
     assert fresh is not None
     assert fresh.previous_response_id is None
     assert fresh.input == full_input
@@ -37667,6 +37787,50 @@ def test_suppressed_catalog_model_remains_an_account_selection_blocker(monkeypat
     assert _filter_accounts_for_model([account], "private-alpha") == []
 
 
+@pytest.mark.asyncio
+async def test_filter_accounts_for_model_routes_business_prolite_via_bootstrap_without_pro_inheritance(monkeypatch):
+    from app.core.openai.model_registry import ModelRegistry, ReasoningLevel, UpstreamModel
+
+    def make_model(slug: str) -> UpstreamModel:
+        return UpstreamModel(
+            slug=slug,
+            display_name=slug,
+            description="",
+            context_window=128000,
+            input_modalities=("text",),
+            supported_reasoning_levels=(ReasoningLevel(effort="medium", description=""),),
+            default_reasoning_level="medium",
+            supports_reasoning_summaries=False,
+            support_verbosity=False,
+            default_verbosity=None,
+            prefer_websockets=True,
+            supports_parallel_tool_calls=True,
+            supported_in_api=True,
+            minimal_client_version=None,
+            priority=0,
+            available_in_plans=frozenset(),
+        )
+
+    registry = ModelRegistry(ttl_seconds=60.0)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.get_model_registry", lambda: registry)
+
+    account = _make_account("acc_business_prolite")
+    account.plan_type = "self_serve_business_prolite"
+
+    # Without a catalog snapshot, bootstrap entitlements admit gpt-5.4 directly.
+    assert _filter_accounts_for_model([account], "gpt-5.4") == [account]
+
+    # Once a snapshot is loaded, pro/prolite entitlements do not leak to self_serve_business_prolite.
+    await registry.update(
+        {
+            "pro": [make_model("pro-only-model")],
+            "prolite": [make_model("prolite-only-model")],
+        }
+    )
+    assert _filter_accounts_for_model([account], "pro-only-model") == []
+    assert _filter_accounts_for_model([account], "prolite-only-model") == []
+
+
 def test_http_bridge_session_rejects_account_without_requested_model(monkeypatch):
     session = cast(
         proxy_service._HTTPBridgeSession,
@@ -40534,3 +40698,1138 @@ async def test_http_bridge_logs_upstream_event_that_matches_no_pending_request(
     # The drop is reported without leaking the identifiers it carried.
     assert "resp_from_another_turn" not in message
     assert "bridge-unroutable" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_mode", ["close", "cancel", "complete"])
+@pytest.mark.parametrize("sdk_contract", [False, True], ids=["native", "public"])
+async def test_responses_bridge_bypass_releases_stream_lease(monkeypatch, exit_mode: str, sdk_contract: bool) -> None:
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account("acc_stream_exit_lease")
+    lease = AccountLease(
+        lease_id="lease-stream-exit",
+        account_id=account.id,
+        kind="stream",
+        acquired_at=0.0,
+    )
+    settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_enabled = False
+    settings.http_responses_session_bridge_idle_ttl_seconds = 60
+    settings.http_responses_session_bridge_codex_idle_ttl_seconds = 60
+    settings.http_responses_session_bridge_max_sessions = 256
+    settings.http_responses_session_bridge_queue_limit = 8
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    settings.http_responses_session_bridge_gateway_safe_mode = False
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        service._load_balancer,
+        "select_account",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=lease)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", AsyncMock(return_value=True))
+    release_lease = AsyncMock(wraps=service._load_balancer.release_account_lease)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def upstream(*args, **kwargs):
+        try:
+            yield 'data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}\n\n'
+            if exit_mode == "cancel":
+                started.set()
+                await asyncio.Event().wait()
+            yield 'data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}\n\n'
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(proxy_service, "core_stream_responses", upstream)
+    source = service.stream_http_responses(
+        _make_transport_policy_payload(),
+        {},
+        codex_session_affinity=False,
+        propagate_http_errors=False,
+        openai_cache_affinity=False,
+        api_key=None,
+        api_key_reservation=None,
+        suppress_text_done_events=False,
+        enforce_openai_sdk_contract=sdk_contract,
+    )
+    probed, error = await proxy_api._probe_stream_startup_error(source)
+    assert error is None
+    chain = proxy_api._normalize_public_responses_stream(
+        proxy_api._stream_proxy_errors_as_response_failed(probed), enforce_openai_sdk_contract=sdk_contract
+    )
+    assert "response.created" in await anext(chain)
+    assert all(call.args != (lease,) for call in release_lease.await_args_list)
+    if exit_mode == "close":
+        await chain.aclose()
+    elif exit_mode == "cancel":
+        pull = asyncio.ensure_future(anext(chain))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        pull.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pull
+    else:
+        remaining = [line async for line in chain]
+        assert sum("response.completed" in line for line in remaining) == 1
+    assert sum(call.args == (lease,) for call in release_lease.await_args_list) == 1
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("keyed", "upstream_path"),
+    [(True, "first_event"), (True, "later_event"), (True, "proxy_response_error"), (False, "proxy_response_error")],
+)
+async def test_stream_responses_route_health_failure_keeps_one_terminal(
+    monkeypatch,
+    caplog,
+    upstream_path: str,
+    keyed: bool,
+):
+    request_logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(request_logs))
+    account = _make_account(f"acc_keyed_owner_rewrite_{upstream_path}")
+    api_key = _make_api_key_data(f"key_keyed_owner_rewrite_{upstream_path}")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id=f"resv_keyed_owner_rewrite_{upstream_path}",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    order: list[str] = []
+
+    async def skip_limits(*_args: object, **_kwargs: object) -> proxy_service.ApiKeyUsageReservationData | None:
+        return reservation if keyed else None
+
+    async def no_rate_limit_headers(*_args: object, **_kwargs: object) -> dict[str, str]:
+        return {}
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **kwargs: object,
+    ) -> bool:
+        assert settled_api_key is (api_key if keyed else None)
+        assert settled_reservation is (reservation if keyed else None)
+        if keyed:
+            assert kwargs.get("wait_for_settlement") is True
+        settlement.usage_settlement_transferred = True
+        if keyed:
+            order.append("settle")
+        return True
+
+    async def handle_stream_error(
+        failed_account: Account,
+        error: UpstreamError,
+        code: str,
+        http_status: int | None = None,
+        *,
+        model: str | None = None,
+    ) -> object:
+        del error
+        assert failed_account is account
+        assert model == "gpt-5.1"
+        if not keyed:
+            assert http_status == 429
+        order.append(f"health:{code}")
+        raise RuntimeError("injected post-terminal health write failure")
+
+    async def core_stream(*_args: object, **_kwargs: object):
+        if not keyed:
+            yield 'data: {"type":"response.created","response":{"id":"resp_owner_rewrite"}}\n\n'
+            yield 'data: {"type":"response.output_text.delta","delta":"hi"}\n\n'
+        if upstream_path == "proxy_response_error":
+            raise proxy_module.ProxyResponseError(
+                429,
+                proxy_module.openai_error("usage_limit_reached", "owner quota exhausted"),
+            )
+        if keyed and upstream_path == "later_event":
+            yield 'data: {"type":"response.created","response":{"id":"resp_owner_rewrite"}}\n\n'
+        yield (
+            'data: {"type":"response.failed","response":{"id":"resp_owner_rewrite","status":"failed",'
+            '"error":{"code":"usage_limit_reached","message":"owner quota exhausted"}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", skip_limits)
+    monkeypatch.setattr(proxy_api, "_rate_limit_headers_for_request", no_rate_limit_headers)
+    monkeypatch.setattr(proxy_service, "core_stream_responses", core_stream)
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(
+        service,
+        "_resolve_websocket_previous_response_owner",
+        AsyncMock(return_value=account.id),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock(side_effect=handle_stream_error))
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+
+    request = Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []})
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": "continue",
+            "previous_response_id": "resp_owner_anchor" if keyed else None,
+            "stream": True,
+        }
+    )
+    response = await proxy_api._stream_responses(
+        request,
+        payload,
+        context=cast(proxy_api.ProxyContext, SimpleNamespace(service=service)),
+        api_key=api_key if keyed else None,
+    )
+
+    assert isinstance(response, StreamingResponse)
+    chunks = [chunk async for chunk in response.body_iterator]
+    body = "".join(chunk.decode() if isinstance(chunk, bytes) else str(chunk) for chunk in chunks)
+    expected_code = "previous_response_owner_unavailable" if keyed else "usage_limit_reached"
+    assert f'"code":"{expected_code}"' in body
+    assert request_logs.calls[-1]["error_code"] == expected_code
+    assert body.count('"type":"response.failed"') == 1
+    assert order == (["settle"] if keyed else []) + ["health:usage_limit_reached"]
+    service._load_balancer.record_success.assert_not_awaited()
+    health_logs = [
+        record for record in caplog.records if "Failed to write post-terminal stream health" in record.message
+    ]
+    assert len(health_logs) == 1
+    assert health_logs[0].exc_info is not None
+
+
+@pytest.mark.parametrize("resets_at", [1_700_003_600, 1_700_003_600.5])
+def test_response_failed_event_from_upstream_error_preserves_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at, "resets_in_seconds": 3600},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+        "resets_at": resets_at,
+    }
+
+
+@pytest.mark.parametrize("resets_at", [float("inf"), float("-inf"), float("nan")])
+def test_response_failed_event_from_upstream_error_omits_nonfinite_reset_metadata(resets_at):
+    event = streaming_retry_module._response_failed_event_from_upstream_error(
+        "rate_limit_exceeded",
+        {"message": "quota exhausted", "resets_at": resets_at},
+        response_id="resp-rate-limit",
+    )
+
+    assert event["response"]["error"] == {
+        "message": "quota exhausted",
+        "type": "server_error",
+        "code": "rate_limit_exceeded",
+    }
+
+
+@pytest.mark.asyncio
+async def test_stream_post_refresh_transient_terminal_preserves_reset_metadata(monkeypatch, caplog):
+    """The post-refresh transient terminal must keep the upstream reset timestamp.
+
+    The last-account branch of ``_stream_post_refresh_with_capacity_recovery``
+    surfaces the exhausted retryable error directly, so it has to build that
+    ``response.failed`` through the reset-preserving helper. A wrapper that
+    carries ``resets_at`` but loses it here leaves the client guessing when the
+    quota window reopens.
+    """
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_post_refresh_reset_metadata")
+    stream_once_calls = 0
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    # The single outer attempt makes ``can_try_other_account`` False, which is
+    # the only path that renders the terminal instead of re-raising 502.
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 1)
+    monkeypatch.setattr(proxy_service, "_MAX_TRANSIENT_SAME_ACCOUNT_RETRIES", 1)
+    monkeypatch.setattr(streaming_retry_module.ProcessNetworkRecovery, "wait", AsyncMock(return_value=None))
+    monkeypatch.setattr(streaming_retry_module.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=[account, account]))
+
+    async def handle_error(account, error, code, **kwargs):
+        if code == "usage_limit_reached":
+            raise RuntimeError("queued health failed after publication")
+        return {"failure_class": "non_retryable"}
+
+    monkeypatch.setattr(service, "_handle_stream_error", handle_error)
+    monkeypatch.setattr(service._load_balancer, "record_errors", AsyncMock())
+    monkeypatch.setattr(service, "_write_request_log", AsyncMock())
+
+    async def fake_stream_once(*_args: object, **_kwargs: object):
+        nonlocal stream_once_calls
+        stream_once_calls += 1
+        if stream_once_calls == 1:
+            raise proxy_module.ProxyResponseError(
+                401,
+                proxy_module.openai_error("invalid_api_key", "expired", error_type="invalid_request_error"),
+            )
+        raise proxy_service._TransientStreamError(
+            "usage_limit_reached",
+            cast(
+                UpstreamError,
+                {
+                    "message": "The usage limit has been reached",
+                    "resets_at": 1_700_003_600.5,
+                    "resets_in_seconds": 3600,
+                },
+            ),
+        )
+        yield ""  # pragma: no cover
+
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True})
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {"session_id": "sid-post-refresh-reset-metadata"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert stream_once_calls == 2
+    assert "Failed to write post-terminal stream health" in caplog.text
+    terminal = json.loads(chunks[-1].split("data: ", 1)[1])
+    assert terminal["type"] == "response.failed"
+    assert terminal["response"]["error"]["code"] == "usage_limit_reached"
+    assert terminal["response"]["error"]["resets_at"] == 1_700_003_600.5
+
+
+def test_log_effort_reports_the_normalized_request_level_fallback():
+    """A normalized request-level effort is what reaches upstream, so log that."""
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.5",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="minimal")
+    registry = _build_registry_with_model("gpt-5.5", ["medium", "high"])
+
+    proxy_request_policy.apply_api_key_enforcement(payload, None, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "medium"
+    assert proxy_request_policy.client_reasoning_effort_for_log(payload) == "medium"
+
+
+def test_websocket_configuration_update_effort_survives_trim_without_leaking_private_state():
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    user = {"role": "user", "content": "continue"}
+    payload = ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "instructions": "", "input": [update, user], "reasoning": {"effort": "low"}}
+    )
+    proxy_request_policy.apply_api_key_enforcement(payload, None)
+    state, text = service._prepare_response_bridge_request_state(
+        payload.model_copy(update={"input": [user]}),
+        api_key=None,
+        api_key_reservation=None,
+        include_type_field=True,
+        attach_event_queue=False,
+        transport=proxy_service._REQUEST_TRANSPORT_WEBSOCKET,
+        client_metadata=None,
+    )
+    wire = json.loads(text)
+    assert state.reasoning_effort == "high"
+    assert wire["reasoning"] == {"effort": "low"}
+    assert wire["input"] == [user]
+    assert "_codex_lb_configuration_update_effort" not in wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["http", "websocket"])
+@pytest.mark.parametrize(
+    ("metadata", "elapsed", "deadline"),
+    [
+        ({"resets_in_seconds": 120.5}, 60, 1120.75),
+        pytest.param({"resets_in_seconds": 120.5}, 60, "unconfirmed", id="settlement-failed"),
+        ({"resets_in_seconds": 120.5}, 120.5, None),
+        ({"resets_at": 1090.5, "resets_in_seconds": 120}, 60, 1090.5),
+        ({"resets_at": 1090.5, "resets_in_seconds": 120}, 95, None),
+    ],
+)
+async def test_keyed_retry_health_uses_original_frame_deadline(monkeypatch, surface, metadata, elapsed, deadline):
+    from app.modules.proxy._service import api_key_usage
+    from app.modules.proxy._service.http_bridge import upstream_events
+    from app.modules.proxy._service.websocket import mixin as ws_mixin
+
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("quota-owner")
+    replacement = _make_account("replacement")
+    api_key = _make_api_key_data("quota-key")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="quota-res", key_id=api_key.id, model="gpt-5.1"
+    )
+    state = proxy_service._WebSocketRequestState(
+        request_id="quota-request",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=reservation,
+        api_key=api_key,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        request_text='{"type":"response.create","model":"gpt-5.1","input":"hi"}',
+        transport=surface,
+        event_queue=asyncio.Queue() if surface == "http" else None,
+        skip_request_log=True,
+    )
+    now = 1000.25
+    clock = SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    for module in (upstream_events, ws_mixin, api_key_usage):
+        monkeypatch.setattr(module, "time", clock)
+    order = []
+
+    async def settle(key, res, settlement, response_id, *, wait_for_settlement):
+        nonlocal now
+        assert key is api_key and res is reservation and wait_for_settlement
+        now += elapsed
+        if deadline == "unconfirmed":
+            order.append("settlement-failed")
+            return False
+        order.append("settled")
+        return True
+
+    async def health(*args, **kwargs):
+        order.append("health")
+
+    handler = AsyncMock(side_effect=health)
+    monkeypatch.setattr(service, "_handle_stream_error", handler)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle)
+    monkeypatch.setattr(service, "_maybe_touch_request_state_api_key_reservation", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "record_success", AsyncMock())
+    control = proxy_service._WebSocketUpstreamControl()
+    pending = deque([state])
+    gate = asyncio.Semaphore(1)
+    error = {"code": "usage_limit_reached", "message": "quota exhausted", **metadata}
+    if surface == "http":
+        session = proxy_service._HTTPBridgeSession(
+            key=proxy_service._HTTPBridgeSessionKey("turn_state_header", "turn", api_key.id),
+            headers={"x-codex-turn-state": "turn"},
+            affinity=proxy_service._AffinityPolicy(key="turn", kind=proxy_service.StickySessionKind.CODEX_SESSION),
+            request_model=state.model,
+            account=account,
+            upstream=MagicMock(),
+            upstream_control=control,
+            pending_requests=pending,
+            pending_lock=anyio.Lock(),
+            response_create_gate=gate,
+            queued_request_count=1,
+            last_used_at=time.monotonic(),
+            idle_ttl_seconds=120.0,
+        )
+        retry = AsyncMock(return_value=True)
+        monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry)
+        await service._process_http_bridge_upstream_text(session, json.dumps({"type": "error", "error": error}))
+        retry.assert_awaited_once()
+    else:
+        await service._process_upstream_websocket_text(
+            json.dumps({"type": "response.failed", "response": {"status": "failed", "error": error}}),
+            account=account,
+            account_id_value=account.id,
+            pending_requests=pending,
+            pending_lock=anyio.Lock(),
+            api_key=api_key,
+            upstream_control=control,
+            response_create_gate=gate,
+        )
+        assert control.replay_request_state is state
+        assert account.id in state.replay_excluded_account_ids
+    assert not order
+    assert len(state.deferred_keyed_stream_health) == 1
+    await service._finalize_websocket_request_state(
+        state,
+        account=replacement,
+        account_id_value=replacement.id,
+        event=None,
+        event_type="response.completed",
+        payload=None,
+        api_key=api_key,
+        upstream_control=control,
+        response_create_gate=gate,
+    )
+    if deadline == "unconfirmed":
+        assert order == ["settlement-failed"]
+        assert state.api_key_reservation is reservation
+        handler.assert_not_awaited()
+        return
+    assert state.deferred_keyed_stream_health == []
+    assert state.api_key_reservation is None
+    if deadline is None:
+        assert order == ["settled"]
+    else:
+        assert order == ["settled", "health"]
+        handler.assert_awaited_once_with(
+            account, {"message": "quota exhausted", "resets_at": deadline}, "usage_limit_reached", model=state.model
+        )
+
+
+@pytest.mark.asyncio
+async def test_keyed_retry_health_release_survives_cancellation(monkeypatch):
+    from app.modules.proxy._service.api_key_usage import _record_retry_health
+
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("quota-owner")
+    reservation = proxy_service.ApiKeyUsageReservationData(reservation_id="res", key_id="key", model="gpt-5.1")
+    state = proxy_service._WebSocketRequestState("request", "gpt-5.1", None, None, reservation, time.monotonic())
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    order = []
+
+    async def release(res):
+        assert res is reservation
+        started.set()
+        await finish.wait()
+        order.append("released")
+
+    async def health(*args, **kwargs):
+        order.append("health")
+
+    monkeypatch.setattr(service, "_release_websocket_reservation", release)
+    monkeypatch.setattr(service, "_handle_stream_error", health)
+    await _record_retry_health(
+        service,
+        state,
+        account,
+        {"resets_in_seconds": 60},
+        "usage_limit_reached",
+        model=state.model,
+        observed_at=time.time(),
+    )
+    task = asyncio.create_task(service._release_websocket_request_state_reservation(state))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert order == ["released", "health"]
+    assert not state.deferred_keyed_stream_health
+    assert state.api_key_reservation is None
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_deferred_quota_reset_at_horizon_survives_handler_validation(relative: bool) -> None:
+    from app.core.balancer.logic import RATE_LIMIT_RESET_MAX_HORIZON_SECONDS, upstream_reset_deadline
+    from app.modules.proxy._service.support import _DeferredKeyedStreamHealthPenalty
+
+    observed_at = 1000.25
+    now = observed_at + 0.125
+    deadline = observed_at + RATE_LIMIT_RESET_MAX_HORIZON_SECONDS
+    metadata: UpstreamError = (
+        {"resets_in_seconds": RATE_LIMIT_RESET_MAX_HORIZON_SECONDS} if relative else {"resets_at": deadline}
+    )
+    penalty = _DeferredKeyedStreamHealthPenalty(
+        account=_make_account("horizon"),
+        error=metadata,
+        code="usage_limit_reached",
+        model="gpt-5.1",
+        observed_at=observed_at,
+    )
+    error = penalty.error_at_settlement(now)
+    assert error is not None
+    assert upstream_reset_deadline(error, now=now) == deadline
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [False, True], ids=["direct", "bridge-routing"])
+@pytest.mark.parametrize("override", [False, True], ids=["local", "forwarded"])
+async def test_responses_reservation_cancel_before_routing(monkeypatch, bridge: bool, override: bool) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_routing")
+    reservation = proxy_service.ApiKeyUsageReservationData("resv_routing", api_key.id, "gpt-5.4")
+    monkeypatch.setattr(proxy_service.get_settings(), "http_responses_session_bridge_enabled", True, raising=False)
+    entered = asyncio.Event()
+    release = AsyncMock()
+
+    async def blocked_settings():
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: SimpleNamespace(get=blocked_settings))
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api, "_release_reservation", release)
+    monkeypatch.setattr(proxy_api, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+    task = asyncio.create_task(
+        proxy_api._stream_responses(
+            Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+            _make_transport_policy_payload(),
+            context=cast(proxy_api.ProxyContext, SimpleNamespace(service=service)),
+            api_key=api_key,
+            prefer_http_bridge=bridge,
+            forwarded_request=override,
+            skip_limit_enforcement=override,
+            api_key_reservation_override=reservation if override else None,
+            include_rate_limit_headers=False,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if override:
+        release.assert_not_awaited()
+    else:
+        release.assert_awaited_once_with(reservation)
+
+
+@pytest.fixture
+def reservation_bridge_service(monkeypatch: pytest.MonkeyPatch) -> proxy_service.ProxyService:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    app_settings = Settings(http_responses_session_bridge_enabled=True, codex_continuation_enabled=False)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: app_settings)
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    return service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adopted", [True, False], ids=["finalizing", "declined"])
+async def test_responses_reservation_collect_owner_forward_failure(
+    monkeypatch, reservation_bridge_service, adopted: bool
+) -> None:
+    from app.modules.proxy import http_bridge_forwarding as bridge
+
+    service = reservation_bridge_service
+    api_key = _make_api_key_data("key_collect")
+    reservation = proxy_service.ApiKeyUsageReservationData("res_collect", api_key.id, "gpt-5.4")
+    owner = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="receiver",
+        owner_endpoint="http://receiver",
+        key=proxy_service._HTTPBridgeSessionKey("turn_state_header", "turn_collect", api_key.id),
+    )
+    release = AsyncMock()
+    finalizing = asyncio.Event()
+    resume = asyncio.Event()
+    finalized: list[str] = []
+
+    async def finalize(reservation_id: str) -> None:
+        finalizing.set()
+        await resume.wait()
+        finalized.append(reservation_id)
+
+    @asynccontextmanager
+    async def owner_post(self, url, *, headers, **kwargs):
+        reservation_id = headers[bridge.HTTP_BRIDGE_RESERVATION_ID_HEADER]
+        assert reservation_id == reservation.reservation_id
+        response_headers = {}
+        if adopted:
+            # The reader took the completed request before the pending send failed.
+            receiver.create_task(finalize(reservation_id))
+            await finalizing.wait()
+        else:
+            response_headers[bridge.HTTP_BRIDGE_RESERVATION_DECLINED_HEADER] = "1"
+        yield SimpleNamespace(
+            status=502,
+            headers=response_headers,
+            text=AsyncMock(return_value=json.dumps(openai_error("upstream_error", "send failed"))),
+        )
+
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=owner))
+    monkeypatch.setattr(aiohttp.ClientSession, "post", owner_post)
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api, "_rate_limit_headers_for_request", AsyncMock(return_value={}))
+    monkeypatch.setattr(proxy_api, "_release_reservation", release)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [(b"x-codex-turn-state", b"turn_collect")],
+        }
+    )
+    async with asyncio.TaskGroup() as receiver:
+        response = await proxy_api.v1_responses(
+            request,
+            proxy_api.V1ResponsesRequest(model="gpt-5.4", input="hello", stream=False),
+            context=proxy_api.ProxyContext(service=service),
+            api_key=api_key,
+        )
+        resume.set()
+
+    assert response.status_code == 502
+    assert bridge.HTTP_BRIDGE_RESERVATION_DECLINED_HEADER not in response.headers
+    if adopted:
+        release.assert_not_awaited()
+        assert finalized == [reservation.reservation_id]
+    else:
+        release.assert_awaited_once_with(reservation)
+        assert not finalized
+
+
+@pytest.mark.asyncio
+async def test_responses_reservation_collect_release_finishes_when_cancelled(
+    monkeypatch, reservation_bridge_service
+) -> None:
+    from app.modules.proxy import http_bridge_forwarding as bridge
+
+    service = reservation_bridge_service
+    api_key = _make_api_key_data("key_collect_cancel")
+    reservation = proxy_service.ApiKeyUsageReservationData("res_collect_cancel", api_key.id, "gpt-5.4")
+    owner = proxy_service._HTTPBridgeOwnerForward(
+        owner_instance="receiver",
+        owner_endpoint="http://receiver",
+        key=proxy_service._HTTPBridgeSessionKey("turn_state_header", "turn_collect_cancel", api_key.id),
+    )
+    releasing = asyncio.Event()
+    resume = asyncio.Event()
+    released: list[str] = []
+
+    async def release(current: proxy_service.ApiKeyUsageReservationData) -> None:
+        releasing.set()
+        await resume.wait()
+        released.append(current.reservation_id)
+
+    @asynccontextmanager
+    async def owner_post(self, url, *, headers, **kwargs):
+        yield SimpleNamespace(
+            status=503,
+            headers={bridge.HTTP_BRIDGE_RESERVATION_DECLINED_HEADER: "1"},
+            text=AsyncMock(return_value=json.dumps(openai_error("upstream_error", "declined"))),
+        )
+
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=owner))
+    monkeypatch.setattr(aiohttp.ClientSession, "post", owner_post)
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api, "_rate_limit_headers_for_request", AsyncMock(return_value={}))
+    monkeypatch.setattr(proxy_api, "_release_reservation", release)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "headers": [(b"x-codex-turn-state", b"turn_collect_cancel")],
+        }
+    )
+    collecting = asyncio.create_task(
+        proxy_api.v1_responses(
+            request,
+            proxy_api.V1ResponsesRequest(model="gpt-5.4", input="hello", stream=False),
+            context=proxy_api.ProxyContext(service=service),
+            api_key=api_key,
+        )
+    )
+    await asyncio.wait_for(releasing.wait(), 2)
+    collecting.cancel()
+    await asyncio.sleep(0)
+    resume.set()
+    done, _ = await asyncio.wait({collecting}, timeout=2)
+    assert done
+    assert collecting.cancelled()
+    assert released == [reservation.reservation_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bridge", [False, True], ids=["direct", "bridge-bypass"])
+@pytest.mark.parametrize("late", [False, True], ids=["startup", "after-handoff"])
+async def test_responses_retry_owns_propagated_error(monkeypatch, late: bool, bridge: bool) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_retry_error")
+    reservation = proxy_service.ApiKeyUsageReservationData("resv_retry_error", api_key.id, "gpt-5.4")
+    api_release = AsyncMock()
+    retry_release = AsyncMock(return_value=True)
+    fail = asyncio.Event()
+    if not late:
+        fail.set()
+
+    async def owner_lookup(**kwargs):
+        await fail.wait()
+        raise proxy_module.ProxyResponseError(503, proxy_module.openai_error("upstream_error", "lookup failed"))
+
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api, "_release_reservation", api_release)
+    monkeypatch.setattr(proxy_api, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", owner_lookup)
+    monkeypatch.setattr(service, "_release_unsettled_stream_api_key_usage", retry_release)
+    settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    app_settings = Settings(http_responses_session_bridge_enabled=False)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: app_settings)
+    if late:
+        monkeypatch.setattr(proxy_api, "_wait_for_first_stream_probe", AsyncMock(return_value=False))
+    response = await proxy_api._stream_responses(
+        Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+        _make_transport_policy_payload(previous_response_id="resp_previous"),
+        context=cast(proxy_api.ProxyContext, SimpleNamespace(service=service)),
+        api_key=api_key,
+        prefer_http_bridge=bridge,
+        include_rate_limit_headers=False,
+    )
+    if late:
+        assert isinstance(response, StreamingResponse)
+        fail.set()
+        chunks = [str(chunk) async for chunk in response.body_iterator]
+        assert sum("response.failed" in chunk for chunk in chunks) == 1
+    else:
+        assert response.status_code == 503
+    api_release.assert_not_awaited()
+    retry_release.assert_awaited_once()
+    assert retry_release.await_args is not None
+    assert retry_release.await_args.kwargs["api_key_reservation"] is reservation
+
+
+@pytest.mark.asyncio
+async def test_responses_cancel_during_lease_release_finishes_owned_cleanup(monkeypatch) -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_lease_cancel")
+    reservation = proxy_service.ApiKeyUsageReservationData("resv_lease_cancel", api_key.id, "gpt-5.4")
+    account = _make_account("acc_lease_cancel")
+    lease = AccountLease(lease_id="owned", account_id=account.id, kind="stream", acquired_at=0.0)
+    releasing = asyncio.Event()
+    resume = asyncio.Event()
+    operations = []
+
+    async def release_lease(current):
+        assert current is lease
+        releasing.set()
+        await resume.wait()
+        operations.append("lease")
+
+    async def fail_refresh(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    async def release_usage(**kwargs):
+        assert kwargs["api_key_reservation"] is reservation
+        operations.append("usage")
+        return True
+
+    api_release = AsyncMock()
+    monkeypatch.setattr(proxy_api, "_STREAM_STARTUP_ERROR_PROBE_SECONDS", 5.0)
+    monkeypatch.setattr(proxy_api, "_release_reservation", api_release)
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", AsyncMock(return_value=reservation))
+    monkeypatch.setattr(proxy_api, "_opportunistic_admission_denial", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(_make_proxy_settings()))
+    monkeypatch.setattr(
+        service,
+        "_select_account_with_budget_compatible",
+        AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=lease)),
+    )
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fail_refresh)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+    monkeypatch.setattr(service, "_release_unsettled_stream_api_key_usage", release_usage)
+    request_task = asyncio.create_task(
+        proxy_api._stream_responses(
+            Request({"type": "http", "method": "POST", "path": "/v1/responses", "headers": []}),
+            _make_transport_policy_payload(),
+            context=cast(proxy_api.ProxyContext, SimpleNamespace(service=service)),
+            api_key=api_key,
+            include_rate_limit_headers=False,
+        )
+    )
+    await asyncio.wait_for(releasing.wait(), 1)
+    request_task.cancel()
+    await asyncio.sleep(0)
+    resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await request_task
+    assert operations == ["lease", "usage"]
+    api_release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["startup", "late", "adopted", "recovery"])
+async def test_responses_reservation_forwarded_bridge_close(monkeypatch, phase: str) -> None:
+    from tests.unit.test_proxy_http_bridge import _make_bridge_session
+
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    api_key = _make_api_key_data("key_forwarded")
+    override = proxy_service.ApiKeyUsageReservationData("res_forwarded", api_key.id, "gpt-5.4")
+    replacement = proxy_service.ApiKeyUsageReservationData("res_recovery", api_key.id, "gpt-5.4")
+    first = _make_bridge_session()
+    recovered = _make_bridge_session()
+    committed = asyncio.Event()
+    api_release = AsyncMock()
+    bridge_release = AsyncMock()
+    reserve = AsyncMock(return_value=replacement)
+
+    async def submit(session, *, request_state, **kwargs):
+        if phase in {"late", "adopted"}:
+            await committed.wait()
+        if phase in {"startup", "late"}:
+            raise proxy_module.ProxyResponseError(503, openai_error("upstream_error", "submit failed"))
+        if phase == "recovery" and session is first:
+            raise proxy_module.ProxyResponseError(400, openai_error("previous_response_not_found", "missing"))
+        session.pending_requests.append(request_state)
+        session.queued_request_count += 1
+        if phase == "adopted":
+            request_state.error_http_status_override = 503
+            await request_state.event_queue.put(
+                'data: {"type":"response.failed","response":{"error":{"code":"upstream_error","message":"failed"}}}\n\n'
+            )
+        else:
+            assert session is recovered
+            await request_state.event_queue.put('data: {"type":"response.created","response":{"id":"resp_retry"}}\n\n')
+        await request_state.event_queue.put(None)
+
+    settings = _make_proxy_settings()
+    settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds = 3600
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    app_settings = Settings(http_responses_session_bridge_enabled=True, codex_continuation_enabled=False)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: app_settings)
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=None))
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-bridge"))
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(side_effect=[first, recovered]))
+    monkeypatch.setattr(service, "_submit_http_bridge_request", submit)
+    monkeypatch.setattr(service, "_register_http_bridge_turn_state", AsyncMock())
+    monkeypatch.setattr(service, "_reset_http_bridge_session_after_local_terminal_error", AsyncMock())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve)
+    monkeypatch.setattr(service, "_release_websocket_reservation", bridge_release)
+    monkeypatch.setattr(service, "_retire_http_bridge_after_drain_if_ready", AsyncMock())
+    monkeypatch.setattr(service, "_maybe_release_idle_http_bridge_session_lease", AsyncMock())
+    monkeypatch.setattr(proxy_api, "_release_reservation", api_release)
+    if phase in {"late", "adopted"}:
+        monkeypatch.setattr(proxy_api, "_HTTP_BRIDGE_STARTUP_ERROR_PROBE_SECONDS", 0.0)
+        monkeypatch.setattr(proxy_api, "_CAPACITY_STARTUP_SIGNAL_DISCOVERY_SECONDS", 0.0)
+
+    response = await proxy_api._stream_responses(
+        Request({"type": "http", "method": "POST", "path": "/internal/bridge/responses", "headers": []}),
+        _make_transport_policy_payload(previous_response_id="resp_prev"),
+        context=proxy_api.ProxyContext(service=service),
+        api_key=api_key,
+        prefer_http_bridge=True,
+        forwarded_request=True,
+        forwarded_affinity_kind="session_header",
+        forwarded_affinity_key="bridge-test",
+        skip_limit_enforcement=True,
+        api_key_reservation_override=override,
+        include_rate_limit_headers=False,
+        enforce_openai_sdk_contract=False,
+    )
+    api_release.assert_not_awaited()
+    if phase == "startup":
+        assert response.status_code == 503
+        assert response.headers["x-codex-bridge-reservation-declined"] == "1"
+        bridge_release.assert_not_awaited()
+        return
+
+    assert isinstance(response, StreamingResponse)
+    assert "x-codex-bridge-reservation-declined" not in response.headers
+    chunks = []
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+            committed.set()
+        else:
+            chunks.append(message["body"])
+
+    await response.stream_response(send)
+    assert committed.is_set()
+    expected_event = b"response.created" if phase == "recovery" else b"response.failed"
+    assert sum(expected_event in chunk for chunk in chunks) == 1
+    if phase == "adopted":
+        api_release.assert_not_awaited()
+        bridge_release.assert_awaited_once_with(override)
+    else:
+        api_release.assert_awaited_once_with(override)
+        if phase == "recovery":
+            reserve.assert_awaited_once()
+            bridge_release.assert_awaited_once_with(replacement)
+        else:
+            bridge_release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adopted", [False, True], ids=["before-submit", "after-submit"])
+async def test_responses_reservation_forwarded_recovery_rate_limit(
+    monkeypatch, reservation_bridge_service, adopted: bool
+) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.core.exceptions import ProxyRateLimitError
+    from app.core.handlers.exceptions import add_exception_handlers
+    from app.modules.proxy import http_bridge_forwarding as bridge
+    from tests.unit.test_proxy_http_bridge import _make_bridge_session
+
+    service = reservation_bridge_service
+    api_key = _make_api_key_data("key_forwarded")
+    payload = _make_transport_policy_payload(previous_response_id="resp_previous")
+    override = proxy_service.ApiKeyUsageReservationData("res_original", api_key.id, payload.model)
+    forward = bridge.HTTPBridgeForwardContext(
+        origin_instance="origin",
+        target_instance=real_get_settings().http_responses_session_bridge_instance_id,
+        codex_session_affinity=False,
+        downstream_turn_state=None,
+        original_affinity_kind="session_header",
+        original_affinity_key="bridge-test",
+        reservation=override,
+    )
+    headers = bridge.build_owner_forward_headers(headers={}, payload=payload, context=forward)
+    api_release = AsyncMock()
+    bridge_release = AsyncMock()
+    reserve = AsyncMock(side_effect=ProxyRateLimitError("Replacement exceeds quota"))
+
+    async def submit(session, *, request_state, **kwargs):
+        if not adopted:
+            raise proxy_module.ProxyResponseError(400, openai_error("previous_response_not_found", "missing"))
+        # A successful submit transfers settlement. The reader already removed the request.
+        request_state.error_http_status_override = 400
+        await request_state.event_queue.put(
+            'data: {"type":"response.failed","response":{"error":{"code":"previous_response_not_found",'
+            '"message":"missing"}}}\n\n'
+        )
+
+    monkeypatch.setattr(service, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="acc-bridge"))
+    monkeypatch.setattr(
+        service,
+        "_get_or_create_http_bridge_session",
+        AsyncMock(side_effect=[_make_bridge_session(), _make_bridge_session()]),
+    )
+    monkeypatch.setattr(service, "_submit_http_bridge_request", submit)
+    monkeypatch.setattr(service, "_register_http_bridge_turn_state", AsyncMock())
+    monkeypatch.setattr(service, "_reset_http_bridge_session_after_local_terminal_error", AsyncMock())
+    monkeypatch.setattr(service, "_reserve_websocket_api_key_usage", reserve)
+    monkeypatch.setattr(service, "_release_websocket_reservation", bridge_release)
+    monkeypatch.setattr(service, "_maybe_release_idle_http_bridge_session_lease", AsyncMock())
+    monkeypatch.setattr(proxy_api, "_validate_internal_bridge_api_key", AsyncMock(return_value=(api_key, None)))
+    monkeypatch.setattr(proxy_api, "_release_reservation", api_release)
+    monkeypatch.setattr(proxy_api, "_HTTP_BRIDGE_STARTUP_ERROR_PROBE_SECONDS", 5.0)
+    app = FastAPI()
+    add_exception_handlers(app)
+    app.include_router(proxy_api.internal_router)
+    app.dependency_overrides[proxy_api.get_proxy_context] = lambda: proxy_api.ProxyContext(service=service)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://receiver") as client:
+        response = await client.post(
+            bridge.HTTP_BRIDGE_INTERNAL_FORWARD_PATH, headers=headers, json=payload.model_dump_for_forwarding()
+        )
+
+    reserve.assert_awaited_once()
+    api_release.assert_not_awaited()
+    bridge_release.assert_not_awaited()
+    assert response.status_code == 429
+    assert response.json() == openai_error("rate_limit_exceeded", "Replacement exceeds quota", "rate_limit_error")
+    assert response.headers.get(bridge.HTTP_BRIDGE_RESERVATION_DECLINED_HEADER) == (None if adopted else "1")
+
+
+@pytest.mark.asyncio
+async def test_responses_reservation_forwarded_empty_stream(monkeypatch) -> None:
+    override = proxy_service.ApiKeyUsageReservationData("res_empty", "key_empty", "gpt-5.4")
+    release = AsyncMock()
+    monkeypatch.setattr(proxy_api, "_release_reservation", release)
+    monkeypatch.setattr(proxy_service, "get_settings", real_get_settings)
+    service = MagicMock(spec=proxy_service.ProxyService)
+    service.stream_http_responses.return_value = aiter(MagicMock())
+    response = await proxy_api._stream_responses(
+        Request({"type": "http", "method": "POST", "path": "/internal/bridge/responses", "headers": []}),
+        _make_transport_policy_payload(),
+        context=proxy_api.ProxyContext(service=service),
+        api_key=None,
+        prefer_http_bridge=True,
+        forwarded_request=True,
+        skip_limit_enforcement=True,
+        api_key_reservation_override=override,
+        include_rate_limit_headers=False,
+        enforce_openai_sdk_contract=False,
+    )
+    assert isinstance(response, StreamingResponse)
+    assert response.status_code == 200
+    release.assert_not_awaited()
+    await response.stream_response(AsyncMock())
+    release.assert_awaited_once_with(override)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rejection", "status", "declined"),
+    [
+        ("no-context", 400, False),
+        ("malformed", 400, False),
+        ("bad-signature", 400, False),
+        ("unsigned-target", 503, False),
+        ("wrong-target", 503, True),
+        ("auth", 401, True),
+        ("payload", 400, True),
+        ("model-policy", 403, True),
+        ("admission", 429, True),
+    ],
+)
+async def test_responses_reservation_forwarded_rejection_marker(monkeypatch, rejection, status, declined) -> None:
+    from app.modules.proxy import http_bridge_forwarding as bridge
+
+    payload = _make_transport_policy_payload()
+    if rejection == "payload":
+        payload = _make_transport_policy_payload(
+            input=[{"type": "compaction_trigger"}, {"role": "user", "content": "hi"}]
+        )
+    target = real_get_settings().http_responses_session_bridge_instance_id
+    context = bridge.HTTPBridgeForwardContext(
+        origin_instance="origin",
+        target_instance="other" if rejection in {"wrong-target", "unsigned-target"} else target,
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        original_request_unanchored=True,
+        reservation=proxy_service.ApiKeyUsageReservationData("res_forwarded", "key_forwarded", payload.model),
+    )
+    headers = bridge.build_owner_forward_headers(headers={}, payload=payload, context=context)
+    if rejection in {"no-context", "malformed"}:
+        headers.clear()
+    elif rejection in {"bad-signature", "unsigned-target"}:
+        headers[bridge.HTTP_BRIDGE_RESERVATION_ID_HEADER] = "tampered"
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": bridge.HTTP_BRIDGE_INTERNAL_FORWARD_PATH,
+            "headers": [(key.encode(), value.encode()) for key, value in headers.items()],
+        }
+    )
+    auth_error = proxy_api.JSONResponse({}, status_code=401) if rejection == "auth" else None
+    api_key = _make_api_key_data("key_forwarded")
+    if rejection == "model-policy":
+        from dataclasses import replace
+
+        api_key = replace(api_key, allowed_models=["other-model"])
+    auth = AsyncMock(return_value=(api_key, auth_error))
+    denial = proxy_api.JSONResponse({}, status_code=429) if rejection == "admission" else None
+    release = AsyncMock()
+    monkeypatch.setattr(proxy_api, "_validate_internal_bridge_api_key", auth)
+    monkeypatch.setattr(proxy_api, "_opportunistic_admission_denial", AsyncMock(return_value=denial))
+    monkeypatch.setattr(proxy_api, "_release_reservation", release)
+    response = await proxy_api.internal_bridge_responses(
+        request, {} if rejection == "malformed" else payload, context=proxy_api.ProxyContext(service=MagicMock())
+    )
+
+    assert response.status_code == status
+    assert response.headers.get("x-codex-bridge-reservation-declined") == ("1" if declined else None)
+    release.assert_not_awaited()
+    if not declined or rejection == "wrong-target":
+        auth.assert_not_awaited()

@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.convertors import Convertor, register_url_convertor
+from starlette.types import Send
 from starlette.websockets import WebSocketState
 
 from app.core import usage as usage_core
@@ -72,9 +73,12 @@ from app.core.errors import (
     response_failed_event,
 )
 from app.core.exceptions import (
+    AppError,
+    ContextWindowExceededError,
     ProxyAuthError,
     ProxyModelNotAllowed,
     ProxyRateLimitError,
+    ProxyReasoningEffortNotAllowed,
     ProxyUpstreamError,
 )
 from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, bridge_public_contract_error_total
@@ -169,13 +173,18 @@ from app.modules.proxy import service as proxy_service_module
 from app.modules.proxy._service.support import (
     _bind_propagated_capacity_startup_ready,
     _bind_propagated_capacity_startup_wait,
+    _LocalStreamReservation,
     _reset_propagated_capacity_startup_ready,
     _reset_propagated_capacity_startup_wait,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.helpers import _rate_limit_details
-from app.modules.proxy.http_bridge_forwarding import parse_forwarded_request
+from app.modules.proxy.http_bridge_forwarding import (
+    HTTP_BRIDGE_RESERVATION_DECLINED_HEADER,
+    HTTP_BRIDGE_TARGET_INSTANCE_HEADER,
+    parse_forwarded_request,
+)
 from app.modules.proxy.images_observability import (
     IMAGE_ROUTE_MODEL_STATE,
     IMAGE_ROUTE_STREAM_STATE,
@@ -1125,6 +1134,18 @@ async def v1_responses(
     )
 
 
+def _decline_forwarded_reservation(response: JSONResponse) -> JSONResponse:
+    response.headers[HTTP_BRIDGE_RESERVATION_DECLINED_HEADER] = "1"
+    return response
+
+
+def _decline_forwarded_app_error(request: Request, exc: AppError) -> JSONResponse:
+    error = openai_error(exc.code, exc.message, error_type=getattr(exc, "error_type", "server_error"))
+    if isinstance(exc, ProxyReasoningEffortNotAllowed):
+        error["error"]["param"] = exc.param
+    return _decline_forwarded_reservation(_logged_error_json_response(request, exc.status_code, error))
+
+
 @internal_router.post(
     "/responses",
     include_in_schema=False,
@@ -1143,20 +1164,32 @@ async def internal_bridge_responses(
     payload: ResponsesRequest | dict[str, JsonValue] = Body(...),
     context: ProxyContext = Depends(get_proxy_context),
 ) -> Response:
-    responses_payload = _validate_backend_responses_payload(request, payload)
-    if isinstance(responses_payload, JSONResponse):
-        return responses_payload
+    # Signatures bind the normalized ResponsesRequest. Only the raw body
+    # fallback needs parsing first. An unparseable body cannot prove origin.
+    if isinstance(payload, ResponsesRequest):
+        responses_payload = payload
+    else:
+        responses_payload = _validate_backend_responses_payload(request, payload)
+        if isinstance(responses_payload, JSONResponse):
+            return responses_payload
+    current_instance = get_settings().http_responses_session_bridge_instance_id
     forwarded_request_context, internal_error = parse_forwarded_request(
-        request.headers,
-        payload=responses_payload,
-        current_instance=get_settings().http_responses_session_bridge_instance_id,
+        request.headers, payload=responses_payload, current_instance=current_instance
     )
     if internal_error is not None or forwarded_request_context is None:
         assert internal_error is not None
-        return _logged_error_json_response(request, internal_error.status_code, internal_error.payload)
+        rejection = _logged_error_json_response(request, internal_error.status_code, internal_error.payload)
+        # The parser rejects a wrong target before checking the signature.
+        # Verify against the claimed target only to mark the original rejection.
+        target = request.headers.get(HTTP_BRIDGE_TARGET_INSTANCE_HEADER, "").strip()
+        if target and target != current_instance:
+            verified, _ = parse_forwarded_request(request.headers, payload=responses_payload, current_instance=target)
+            if verified is not None:
+                return _decline_forwarded_reservation(rejection)
+        return rejection
     api_key, auth_error = await _validate_internal_bridge_api_key(request)
     if auth_error is not None:
-        return auth_error
+        return _decline_forwarded_reservation(auth_error)
     if forwarded_request_context.context.signature_version is None:
         try:
             await context.service.validate_http_bridge_legacy_forward_anchor(
@@ -1167,7 +1200,7 @@ async def internal_bridge_responses(
                 api_key=api_key,
             )
         except ProxyResponseError as exc:
-            return _logged_error_json_response(request, exc.status_code, exc.payload)
+            return _decline_forwarded_reservation(_logged_error_json_response(request, exc.status_code, exc.payload))
     skip_limit_enforcement = api_key is None or forwarded_request_context.context.reservation is not None
     forwarded_headers = _strip_internal_bridge_headers(request.headers)
     if forwarded_request_context.context.original_request_unanchored:
@@ -3579,17 +3612,22 @@ async def _stream_responses(
 ) -> Response:
     # Owner-forwarded payloads already passed enforcement and tier fallback
     # on the origin instance; retain the signed effective tier.
-    forwarded_effective_service_tier = payload.service_tier if forwarded_request else None
-    service_tier_was_enforced = apply_api_key_enforcement(payload, api_key)
-    if forwarded_request:
-        payload.service_tier = forwarded_effective_service_tier
-    else:
-        apply_enforced_service_tier_model_fallback(
-            payload,
-            service_tier_was_enforced=service_tier_was_enforced,
-        )
-    validate_model_access(api_key, payload.model)
-    enforce_context_window(payload)
+    try:
+        forwarded_effective_service_tier = payload.service_tier if forwarded_request else None
+        service_tier_was_enforced = apply_api_key_enforcement(payload, api_key)
+        if forwarded_request:
+            payload.service_tier = forwarded_effective_service_tier
+        else:
+            apply_enforced_service_tier_model_fallback(
+                payload,
+                service_tier_was_enforced=service_tier_was_enforced,
+            )
+        validate_model_access(api_key, payload.model)
+        enforce_context_window(payload)
+    except (ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed, ContextWindowExceededError) as exc:
+        if not forwarded_request:
+            raise
+        return _decline_forwarded_app_error(request, exc)
     compact_payload: ResponsesCompactRequest | None = None
     if codex_session_affinity:
         try:
@@ -3623,10 +3661,11 @@ async def _stream_responses(
                 compact_payload.to_payload()
         except ClientPayloadError as exc:
             error = openai_client_payload_error(exc)
-            return _logged_error_json_response(request, 400, error)
+            rejection = _logged_error_json_response(request, 400, error)
+            return _decline_forwarded_reservation(rejection) if forwarded_request else rejection
     admission_denial = await _opportunistic_admission_denial(request, context, api_key, model=payload.model)
     if admission_denial is not None:
-        return admission_denial
+        return _decline_forwarded_reservation(admission_denial) if forwarded_request else admission_denial
     owns_reservation = api_key_reservation_override is None
     reservation = (
         api_key_reservation_override
@@ -3722,6 +3761,10 @@ async def _stream_responses(
         finally:
             if owns_reservation:
                 await _release_reservation(reservation)
+    # Both the probe and the service observe the same take(), including when
+    # the reservation was supplied by the forwarding instance.
+    local_reservation = _LocalStreamReservation(reservation) if reservation is not None else None
+    forwarded_override = local_reservation if forwarded_request and not owns_reservation else None
     capacity_wait_event = asyncio.Event()
     capacity_ready_event = _CapacityStartupReadyEvent()
     payload.stream = True
@@ -3734,6 +3777,7 @@ async def _stream_responses(
             openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=reservation,
+            local_reservation=local_reservation,
             suppress_text_done_events=suppress_text_done_events,
             downstream_turn_state=downstream_turn_state,
             forwarded_request=forwarded_request,
@@ -3755,6 +3799,7 @@ async def _stream_responses(
             openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=reservation,
+            local_reservation=local_reservation,
             suppress_text_done_events=suppress_text_done_events,
             client_ip=client_ip,
             enforce_openai_sdk_contract=enforce_openai_sdk_contract,
@@ -3762,8 +3807,9 @@ async def _stream_responses(
     capacity_wait_token = _bind_propagated_capacity_startup_wait(capacity_wait_event)
     capacity_ready_token = _bind_propagated_capacity_startup_ready(capacity_ready_event)
     try:
-        stream, startup_error = await _probe_stream_startup_error(
+        probe, startup_error = await _probe_stream_startup_error(
             stream,
+            local_reservation=local_reservation if owns_reservation else None,
             convert_event_errors=bridge_active and enforce_openai_sdk_contract,
             timeout_seconds=(
                 _HTTP_BRIDGE_STARTUP_ERROR_PROBE_SECONDS if prefer_http_bridge else _STREAM_STARTUP_ERROR_PROBE_SECONDS
@@ -3771,23 +3817,30 @@ async def _stream_responses(
             capacity_wait_event=capacity_wait_event,
             capacity_ready_event=capacity_ready_event,
         )
+    except AppError as exc:
+        if forwarded_override is None or forwarded_override.reservation is None:
+            raise
+        return _decline_forwarded_app_error(request, exc)
     finally:
         _reset_propagated_capacity_startup_ready(capacity_ready_token)
         _reset_propagated_capacity_startup_wait(capacity_wait_token)
     if startup_error is not None:
-        if owns_reservation:
-            await _release_reservation(reservation)
-        return _stream_startup_error_response(
+        rejection = _stream_startup_error_response(
             request,
             startup_error,
             headers=rate_limit_headers,
             previous_response_id=payload.previous_response_id,
         )
+        if forwarded_override is not None and forwarded_override.reservation is not None:
+            return _decline_forwarded_reservation(rejection)
+        return rejection
+    if forwarded_override is not None:
+        # A streaming 200 ends the origin's responsibility. After joining the
+        # source, the probe can release an override that nobody took.
+        probe.reservation_on_close = forwarded_override
     stream = _normalize_public_responses_stream(
         _stream_proxy_errors_as_response_failed(
-            stream,
-            owns_reservation=owns_reservation,
-            reservation=reservation,
+            probe,
             previous_response_id=payload.previous_response_id,
         ),
         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
@@ -3799,16 +3852,17 @@ async def _stream_responses(
         stream = _prepend_initial_sse_heartbeat(
             stream,
             keepalive_frame,
+            probe=probe,
             request_id=get_request_id(),
             route_family="responses",
         )
-    return StreamingResponse(
+    return _ResponsesStreamingResponse(
         inject_sse_keepalives(
             stream,
             get_settings().sse_keepalive_interval_seconds,
             keepalive_frame=keepalive_frame,
         ),
-        media_type="text/event-stream",
+        probe,
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
@@ -3861,6 +3915,7 @@ async def _collect_responses(
         if downstream_turn_state is not None
         else {}
     )
+    local_reservation = _LocalStreamReservation(reservation) if reservation is not None else None
     payload.stream = True
     if prefer_http_bridge:
         stream = context.service.stream_http_responses(
@@ -3871,6 +3926,7 @@ async def _collect_responses(
             openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=reservation,
+            local_reservation=local_reservation,
             suppress_text_done_events=suppress_text_done_events,
             downstream_turn_state=downstream_turn_state,
             client_ip=client_ip,
@@ -3884,6 +3940,7 @@ async def _collect_responses(
             openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=reservation,
+            local_reservation=local_reservation,
             suppress_text_done_events=suppress_text_done_events,
             client_ip=client_ip,
         )
@@ -3895,7 +3952,6 @@ async def _collect_responses(
             captured_turn_state_headers=captured_turn_state_headers,
         )
     except ProxyResponseError as exc:
-        await _release_reservation(reservation)
         error = _parse_error_envelope(exc.payload)
         error, masked = _mask_previous_response_not_found_error_envelope(error, payload.previous_response_id)
         return _logged_error_json_response(
@@ -3904,6 +3960,12 @@ async def _collect_responses(
             error.model_dump(mode="json", exclude_none=True),
             headers={**captured_turn_state_headers, **rate_limit_headers},
         )
+    finally:
+        if local_reservation is not None and (unassigned := local_reservation.take()) is not None:
+            # take() cleared the slot, so a cancelled request must still finish this release.
+            cancellation = await _shared_await_cleanup_deferring_cancellation(_release_reservation(unassigned))
+            if cancellation is not None:
+                raise cancellation
     if isinstance(response_payload, OpenAIResponsePayload):
         if response_payload.status == "failed":
             error_payload = _error_envelope_from_response(response_payload.error)
@@ -4486,44 +4548,116 @@ async def _wait_for_first_stream_probe(
         raise
 
 
+async def _close_responses_stream(stream: object) -> None:
+    # A cleanup failure must not replace the original transport error.
+    with anyio.CancelScope(shield=True):
+        try:
+            await _aclose_stream(stream)
+        except Exception:
+            logger.warning("Failed to close Responses stream", exc_info=True)
+
+
+class _ProbedResponsesStream(AsyncIterator[str]):
+    """Own the eager first pull even before a body generator starts iterating."""
+
+    def __init__(self, source: AsyncIterator[str], local_reservation: _LocalStreamReservation | None = None) -> None:
+        self.source = source
+        self.reservation_on_close = local_reservation
+        self.first_task = _create_first_stream_probe_task(source)
+        self._first = True
+        self._closed = False
+
+    async def __anext__(self) -> str:
+        if self._closed:
+            raise StopAsyncIteration
+        if self._first:
+            self._first = False
+            return await self.first_task
+        return await anext(self.source)
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        cancellation = await _shared_await_cleanup_deferring_cancellation(self._finish_close())
+        if cancellation is not None:
+            raise cancellation
+
+    async def _finish_close(self) -> None:
+        if not self.first_task.done():
+            self.first_task.cancel()
+            await asyncio.gather(self.first_task, return_exceptions=True)
+        try:
+            await _close_responses_stream(self.source)
+        finally:
+            # Join the last pull first: routing may have transferred ownership
+            # while the probe was waiting or while the source was closing.
+            if self.reservation_on_close is not None and (unassigned := self.reservation_on_close.take()) is not None:
+                try:
+                    await _release_reservation(unassigned)
+                except Exception:
+                    logger.warning("Failed to release unassigned Responses reservation", exc_info=True)
+
+
+class _ResponsesStreamingResponse(StreamingResponse):
+    def __init__(self, body: AsyncIterator[str], probe: _ProbedResponsesStream, *, headers: Mapping[str, str]) -> None:
+        super().__init__(body, media_type="text/event-stream", headers=headers)
+        self._probe = probe
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # A failed header/heartbeat write can precede the first pull of
+            # the normalizer. Stop any keepalive pull before closing its source.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await _close_responses_stream(self.body_iterator)
+                finally:
+                    await self._probe.aclose()
+
+
 async def _probe_stream_startup_error(
     stream: AsyncIterator[str],
     *,
+    local_reservation: _LocalStreamReservation | None = None,
     convert_event_errors: bool = False,
     timeout_seconds: float | None = None,
     capacity_wait_event: asyncio.Event | None = None,
     capacity_ready_event: asyncio.Event | None = None,
-) -> tuple[AsyncIterator[str], ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
+) -> tuple[_ProbedResponsesStream, ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
     if timeout_seconds is None:
         timeout_seconds = _STREAM_STARTUP_ERROR_PROBE_SECONDS
-    first_task = _create_first_stream_probe_task(stream)
-    probe_done = await _wait_for_first_stream_probe(
-        first_task,
-        timeout_seconds=timeout_seconds,
-        capacity_wait_event=capacity_wait_event,
-        capacity_ready_event=capacity_ready_event,
-    )
-    if not probe_done:
-        # Probe window elapsed before the first item arrived. Hand the still-
-        # running task off to be consumed by the streamed response. asyncio.wait
-        # (rather than wait_for + shield) never cancels the task on timeout,
-        # avoiding the Python 3.14 "exception in shielded future" log when the
-        # upstream later returns an error such as a 429 from the admission gate.
-        return _prepend_first_task(first_task, stream), None
+    probe = _ProbedResponsesStream(stream, local_reservation)
     try:
-        first = first_task.result()
-    except StopAsyncIteration:
-        return _prepend_first(None, stream), None
-    except ProxyResponseError as exc:
-        return _prepend_first(None, stream), exc
-    if convert_event_errors:
-        first_error = _stream_event_error_envelope(first)
-        if first_error is not None:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                await aclose()
-            return _prepend_first(None, stream), first_error
-    return _prepend_first(first, stream), None
+        probe_done = await _wait_for_first_stream_probe(
+            probe.first_task,
+            timeout_seconds=timeout_seconds,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+        )
+        if not probe_done:
+            return probe, None
+        try:
+            first = probe.first_task.result()
+        except StopAsyncIteration:
+            # Empty streams still return 200. A local reservation can settle
+            # now, but a forwarded one joins the probe only on the 200 path.
+            if local_reservation is not None:
+                await probe.aclose()
+            return probe, None
+        except ProxyResponseError as exc:
+            await probe.aclose()
+            return probe, exc
+        if convert_event_errors:
+            first_error = _stream_event_error_envelope(first)
+            if first_error is not None:
+                await probe.aclose()
+                return probe, first_error
+        return probe, None
+    except BaseException:
+        await probe.aclose()
+        raise
 
 
 _CHAT_COMPLETIONS_STARTUP_EVENT_TYPES: Final[set[str]] = {
@@ -4879,33 +5013,33 @@ async def _prepend_initial_sse_heartbeat(
     *,
     request_id: str | None = None,
     route_family: str = "responses",
+    probe: _ProbedResponsesStream | None = None,
 ) -> AsyncIterator[str]:
     logger.info(
         "responses_stream_heartbeat request_id=%s route_family=%s stage=initial elapsed_seconds=0.000",
         request_id,
         route_family,
     )
-    yield keepalive_frame
-    async for line in stream:
-        yield line
+    try:
+        yield keepalive_frame
+        async for line in stream:
+            yield line
+    finally:
+        await _close_responses_stream(stream)
+        # Closing a never-started normalizer cannot run its finally.
+        if probe is not None:
+            await probe.aclose()
 
 
 async def _stream_proxy_errors_as_response_failed(
     stream: AsyncIterator[str],
     *,
-    owns_reservation: bool = False,
-    reservation: ApiKeyUsageReservationData | None = None,
     previous_response_id: str | None = None,
 ) -> AsyncIterator[str]:
     try:
         async for line in stream:
             yield line
     except ProxyResponseError as exc:
-        if owns_reservation:
-            try:
-                await _release_reservation(reservation)
-            except Exception:
-                logger.warning("Failed to release stream reservation after upstream proxy error", exc_info=True)
         envelope = _parse_error_envelope(exc.payload)
         envelope, _ = _mask_previous_response_not_found_error_envelope(envelope, previous_response_id)
         error = envelope.error
@@ -4917,6 +5051,8 @@ async def _stream_proxy_errors_as_response_failed(
                 error_param=error.param if error else None,
             )
         )
+    finally:
+        await _close_responses_stream(stream)
 
 
 def _stream_startup_error_response(
@@ -5388,7 +5524,7 @@ async def _normalize_public_responses_stream(
     *,
     enforce_openai_sdk_contract: bool = True,
     previous_response_id: str | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     """Normalize the upstream SSE event stream for the public /v1 surface.
 
     Args:
@@ -5482,86 +5618,106 @@ async def _normalize_public_responses_stream(
             return normalized_payload, created_sequence_number
         return payload, None
 
-    async for event_block in stream:
-        if event_block.strip() == "data: [DONE]":
-            done_seen = True
-            if terminal_seen:
+    try:
+        async for event_block in stream:
+            if event_block.strip() == "data: [DONE]":
+                done_seen = True
+                if terminal_seen:
+                    yield event_block
+                continue
+            if _looks_like_sse_comment_block(event_block):
                 yield event_block
-            continue
-        if _looks_like_sse_comment_block(event_block):
-            yield event_block
-            continue
-        payload = _parse_sse_payload(event_block)
-        if payload is None:
-            if _looks_like_sse_data_block(event_block):
-                contract_violation_kind = contract_violation_kind or "invalid_json"
-            continue
-        raw_event_type = payload.get("type")
-        if (
-            enforce_openai_sdk_contract
-            and isinstance(raw_event_type, str)
-            and raw_event_type
-            in (
-                "response.completed",
-                "response.incomplete",
+                continue
+            payload = _parse_sse_payload(event_block)
+            if payload is None:
+                if _looks_like_sse_data_block(event_block):
+                    contract_violation_kind = contract_violation_kind or "invalid_json"
+                continue
+            raw_event_type = payload.get("type")
+            if (
+                enforce_openai_sdk_contract
+                and isinstance(raw_event_type, str)
+                and raw_event_type
+                in (
+                    "response.completed",
+                    "response.incomplete",
+                )
+            ):
+                response_obj = payload.get("response")
+                if is_json_mapping(response_obj):
+                    existing_output = response_obj.get("output")
+                    needs_backfill = not (isinstance(existing_output, list) and existing_output)
+                    if needs_backfill and output_items:
+                        merged_response = _merge_collected_output_items(response_obj, output_items)
+                        payload = dict(payload)
+                        payload["response"] = merged_response
+            normalized_payload, violation_kind = _normalize_public_stream_payload(
+                payload,
+                enforce_openai_sdk_contract=enforce_openai_sdk_contract,
+                previous_response_id=previous_response_id,
             )
-        ):
-            response_obj = payload.get("response")
-            if is_json_mapping(response_obj):
-                existing_output = response_obj.get("output")
-                needs_backfill = not (isinstance(existing_output, list) and existing_output)
-                if needs_backfill and output_items:
-                    merged_response = _merge_collected_output_items(response_obj, output_items)
-                    payload = dict(payload)
-                    payload["response"] = merged_response
-        normalized_payload, violation_kind = _normalize_public_stream_payload(
-            payload,
-            enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-            previous_response_id=previous_response_id,
-        )
-        if violation_kind is not None:
-            contract_violation_kind = contract_violation_kind or violation_kind
-        if normalized_payload is None:
-            continue
-        event_type = normalized_payload.get("type")
-        synthetic_created = None
-        if (
-            enforce_openai_sdk_contract
-            and not created_emitted
-            and isinstance(event_type, str)
-            and event_type != "response.created"
-        ):
-            synthetic_created = _synthetic_response_created_envelope(normalized_payload)
-        normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
-            normalized_payload,
-            reserve_created_sequence=synthetic_created is not None,
-        )
-        if synthetic_created is not None and synthetic_created_sequence is not None:
-            synthetic_created["sequence_number"] = synthetic_created_sequence
-        if not enforce_openai_sdk_contract and (
-            event_type == "error" or is_json_mapping(normalized_payload.get("error"))
-        ):
-            terminal_seen = True
-            yield event_block
-            continue
-
-        if enforce_openai_sdk_contract and not created_emitted and isinstance(event_type, str):
-            if event_type == "response.created":
-                created_emitted = True
-                yield format_sse_event(normalized_payload)
-                response_id = _response_id_from_event_payload(normalized_payload)
-                for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                    yield formatted_payload
+            if violation_kind is not None:
+                contract_violation_kind = contract_violation_kind or violation_kind
+            if normalized_payload is None:
+                continue
+            event_type = normalized_payload.get("type")
+            synthetic_created = None
+            if (
+                enforce_openai_sdk_contract
+                and not created_emitted
+                and isinstance(event_type, str)
+                and event_type != "response.created"
+            ):
+                synthetic_created = _synthetic_response_created_envelope(normalized_payload)
+            normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
+                normalized_payload,
+                reserve_created_sequence=synthetic_created is not None,
+            )
+            if synthetic_created is not None and synthetic_created_sequence is not None:
+                synthetic_created["sequence_number"] = synthetic_created_sequence
+            if not enforce_openai_sdk_contract and (
+                event_type == "error" or is_json_mapping(normalized_payload.get("error"))
+            ):
+                terminal_seen = True
+                yield event_block
                 continue
 
-            if synthetic_created is not None:
-                yield format_sse_event(synthetic_created)
-                created_emitted = True
-                response_id = _response_id_from_event_payload(synthetic_created)
-                for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                    yield formatted_payload
-            elif _should_buffer_public_pre_created_event(event_type):
-                if len(pre_created_buffer) >= _PUBLIC_RESPONSES_PRE_CREATED_BUFFER_LIMIT:
+            if enforce_openai_sdk_contract and not created_emitted and isinstance(event_type, str):
+                if event_type == "response.created":
+                    created_emitted = True
+                    yield format_sse_event(normalized_payload)
+                    response_id = _response_id_from_event_payload(normalized_payload)
+                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
+                        yield formatted_payload
+                    continue
+
+                if synthetic_created is not None:
+                    yield format_sse_event(synthetic_created)
+                    created_emitted = True
+                    response_id = _response_id_from_event_payload(synthetic_created)
+                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
+                        yield formatted_payload
+                elif _should_buffer_public_pre_created_event(event_type):
+                    if len(pre_created_buffer) >= _PUBLIC_RESPONSES_PRE_CREATED_BUFFER_LIMIT:
+                        error_kind = contract_violation_kind or "upstream_stream_truncated"
+                        for formatted_payload in _public_response_failed_event_blocks(
+                            error_kind,
+                            include_created=True,
+                            sequence_number=next_sequence_number,
+                        ):
+                            yield formatted_payload
+                        return
+                    pre_created_buffer.append(normalized_payload)
+                    continue
+                elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
+                    if event_type == "error":
+                        for formatted_payload in _public_response_failed_event_blocks_from_error(
+                            normalized_payload,
+                            include_created=True,
+                            sequence_number=next_sequence_number,
+                        ):
+                            yield formatted_payload
+                        return
                     error_kind = contract_violation_kind or "upstream_stream_truncated"
                     for formatted_payload in _public_response_failed_event_blocks(
                         error_kind,
@@ -5570,56 +5726,39 @@ async def _normalize_public_responses_stream(
                     ):
                         yield formatted_payload
                     return
-                pre_created_buffer.append(normalized_payload)
-                continue
-            elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-                if event_type == "error":
-                    for formatted_payload in _public_response_failed_event_blocks_from_error(
-                        normalized_payload,
-                        include_created=True,
-                        sequence_number=next_sequence_number,
-                    ):
-                        yield formatted_payload
-                    return
-                error_kind = contract_violation_kind or "upstream_stream_truncated"
-                for formatted_payload in _public_response_failed_event_blocks(
-                    error_kind,
-                    include_created=True,
+
+            if enforce_openai_sdk_contract and event_type == "error":
+                for formatted_payload in _public_response_failed_event_blocks_from_error(
+                    normalized_payload,
+                    include_created=not created_emitted,
                     sequence_number=next_sequence_number,
                 ):
                     yield formatted_payload
                 return
 
-        if enforce_openai_sdk_contract and event_type == "error":
-            for formatted_payload in _public_response_failed_event_blocks_from_error(
-                normalized_payload,
-                include_created=not created_emitted,
-                sequence_number=next_sequence_number,
-            ):
+            _collect_output_item_event(normalized_payload, output_items)
+            if event_type == "response.output_text.delta":
+                seen_text_delta_keys.add(_text_delta_stream_key(normalized_payload))
+            for formatted_payload in formatted_payloads_with_synthetic_deltas(normalized_payload):
                 yield formatted_payload
+            if isinstance(event_type, str) and event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
+                terminal_seen = True
+        if terminal_seen:
+            if not done_seen and not enforce_openai_sdk_contract:
+                yield "data: [DONE]\n\n"
             return
-
-        _collect_output_item_event(normalized_payload, output_items)
-        if event_type == "response.output_text.delta":
-            seen_text_delta_keys.add(_text_delta_stream_key(normalized_payload))
-        for formatted_payload in formatted_payloads_with_synthetic_deltas(normalized_payload):
+        error_kind = contract_violation_kind or (
+            "upstream_stream_truncated" if enforce_openai_sdk_contract else "stream_incomplete"
+        )
+        include_created = enforce_openai_sdk_contract and not created_emitted
+        for formatted_payload in _public_response_failed_event_blocks(
+            error_kind,
+            include_created=include_created,
+            sequence_number=next_sequence_number if enforce_openai_sdk_contract else None,
+        ):
             yield formatted_payload
-        if isinstance(event_type, str) and event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-            terminal_seen = True
-    if terminal_seen:
-        if not done_seen and not enforce_openai_sdk_contract:
-            yield "data: [DONE]\n\n"
-        return
-    error_kind = contract_violation_kind or (
-        "upstream_stream_truncated" if enforce_openai_sdk_contract else "stream_incomplete"
-    )
-    include_created = enforce_openai_sdk_contract and not created_emitted
-    for formatted_payload in _public_response_failed_event_blocks(
-        error_kind,
-        include_created=include_created,
-        sequence_number=next_sequence_number if enforce_openai_sdk_contract else None,
-    ):
-        yield formatted_payload
+    finally:
+        await _close_responses_stream(stream)
 
 
 def _should_buffer_public_pre_created_event(event_type: str) -> bool:

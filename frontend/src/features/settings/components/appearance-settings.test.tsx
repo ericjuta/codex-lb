@@ -1,3 +1,4 @@
+import { useDashboardPreferencesStore } from "@/hooks/use-dashboard-preferences";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -30,9 +31,26 @@ function installLocalStorageMock() {
 describe("AppearanceSettings", () => {
   beforeEach(() => {
     installLocalStorageMock();
+    useDashboardPreferencesStore.setState({ dashboardDisplayMode: "weeklyPace" });
     useThemeStore.setState({ preference: "light", theme: "light", initialized: true });
     useTimeFormatStore.setState({ timeFormat: "12h" });
     useAccountQuotaDisplayStore.setState({ quotaDisplay: "both" });
+  });
+
+  it("switches the dashboard activity view", async () => {
+    const user = userEvent.setup();
+    render(<AppearanceSettings />);
+
+    const weeklyPace = screen.getByRole("button", { name: "Weekly credits pace" });
+    const requestHeatmap = screen.getByRole("button", { name: "Request activity heatmap" });
+    expect(weeklyPace).toHaveAttribute("aria-pressed", "true");
+    expect(requestHeatmap).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(requestHeatmap);
+
+    expect(requestHeatmap).toHaveAttribute("aria-pressed", "true");
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("requestHeatmap");
+    expect(window.localStorage.getItem("codex-lb-dashboard-display-mode")).toBe("requestHeatmap");
   });
 
   it("exposes selected state for the time-format toggle", async () => {

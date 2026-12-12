@@ -37,9 +37,13 @@ class CodexTransportError(RuntimeError):
         error_code: str | None = None,
         retryable_same_contract: bool = False,
         failure_phase: str | None = None,
+        route: ResolvedUpstreamRoute | None = None,
+        fallback_used: bool | None = None,
         is_tls_verification_failure: bool = False,
     ) -> None:
         super().__init__(message)
+        self.route = route
+        self.fallback_used = fallback_used
         self.status_code = status_code
         self.error_code = error_code
         self.retryable_same_contract = retryable_same_contract
@@ -249,8 +253,10 @@ class CodexClient:
                                 retryable_same_contract=False,
                             ) from None
                 return CodexRequestResult(response, candidate, index > 0)
-            except CodexTransportError:
+            except CodexTransportError as exc:
                 if index == len(endpoints) - 1 or not allow_fallback:
+                    exc.route = candidate
+                    exc.fallback_used = index > 0
                     raise
             except Exception as exc:
                 if index == len(endpoints) - 1 or not allow_fallback:
@@ -260,6 +266,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect" if is_pre_dispatch_connection_failure(exc) else "request",
                         retryable_same_contract=is_pre_dispatch_connection_failure(exc),
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
         raise RuntimeError("unreachable Codex client fallback state")
 
@@ -325,6 +333,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect",
                         retryable_same_contract=False,
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
                 if handshake_status is None and not retry_network_errors:
                     raise _transport_error(
@@ -333,6 +343,8 @@ class CodexClient:
                         exc,
                         failure_phase="connect",
                         retryable_same_contract=False,
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
                 if index == len(endpoints) - 1:
                     raise _transport_error(
@@ -343,6 +355,8 @@ class CodexClient:
                         # No response.create frame can be delivered before the
                         # websocket open returns to its caller.
                         retryable_same_contract=is_pre_dispatch_connection_failure(exc),
+                        route=candidate,
+                        fallback_used=index > 0,
                     ) from None
         raise RuntimeError("unreachable Codex client websocket fallback state")
 
@@ -382,6 +396,7 @@ async def _request_via_socks_proxy(
         timeout=aiohttp.ClientTimeout(total=None),
         trust_env=False,
     )
+    closed = False
     try:
         try:
             response = await session.request(method, url, **kwargs)
@@ -405,11 +420,12 @@ async def _request_via_socks_proxy(
                     retryable_same_contract=False,
                 ) from None
         return _SessionOwnedResponse(response, session)
-    except Exception:
+    except BaseException:
+        closed = True
         await session.close()
         raise
     finally:
-        if buffer_response:
+        if buffer_response and not closed:
             await session.close()
 
 
@@ -551,6 +567,8 @@ def _transport_error(
     *,
     failure_phase: str,
     retryable_same_contract: bool,
+    route: ResolvedUpstreamRoute | None = None,
+    fallback_used: bool | None = None,
 ) -> CodexTransportError:
     process_network_failure = is_process_network_failure(exc, include_permanent_dns=False)
     return CodexTransportError(
@@ -563,6 +581,8 @@ def _transport_error(
         error_code=PROCESS_NETWORK_UNAVAILABLE_CODE if process_network_failure else None,
         retryable_same_contract=retryable_same_contract,
         failure_phase=failure_phase,
+        route=route,
+        fallback_used=fallback_used,
         is_tls_verification_failure=isinstance(exc, aiohttp.ClientSSLError),
     )
 

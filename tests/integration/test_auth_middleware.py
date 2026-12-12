@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from app.core.auth.dashboard_mode import DashboardAuthMode
+from app.core.auth.dashboard_mode import DashboardAuthMode, get_dashboard_request_auth
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.crypto import TokenEncryptor
@@ -1153,3 +1153,114 @@ async def test_codex_usage_blocks_unregistered_chatgpt_account_id(async_client, 
     )
     assert blocked.status_code == 401
     assert blocked.json()["error"]["code"] == "invalid_api_key"
+
+
+def _add_dashboard_proxy_header_echo_route(app: FastAPI) -> None:
+    @app.get("/test/dashboard-proxy-header")
+    async def echo_dashboard_proxy_header(request: Request) -> dict[str, str | None]:
+        auth = get_dashboard_request_auth(request)
+        return {
+            "remote_user": request.headers.get("Remote-User"),
+            "client_host": request.client.host if request.client is not None else None,
+            "actor": auth.actor if auth is not None else None,
+            "scheme": request.url.scheme,
+        }
+
+    app.router.routes.insert(0, app.router.routes.pop())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_peer", ["203.0.113.24", "2001:db8::24"])
+async def test_trusted_header_mode_rejects_spoofed_proxy_identity_from_untrusted_raw_peer(
+    app_instance,
+    monkeypatch,
+    raw_peer: str,
+):
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    _set_dashboard_auth_env(
+        monkeypatch,
+        mode=DashboardAuthMode.TRUSTED_HEADER,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs="10.0.0.0/8",
+    )
+
+    _add_dashboard_proxy_header_echo_route(app_instance)
+
+    async with app_instance.router.lifespan_context(app_instance):
+        transport = ASGITransport(app=app_instance, client=(raw_peer, 50000))
+        async with AsyncClient(transport=transport, base_url="http://lb.example") as direct_client:
+            header_response = await direct_client.get(
+                "/test/dashboard-proxy-header",
+                headers={
+                    "X-Forwarded-For": "10.0.0.2",
+                    "X-Forwarded-Proto": "https",
+                    "Remote-User": "attacker@example.com",
+                },
+            )
+            response = await direct_client.get(
+                "/api/settings",
+                headers={
+                    "X-Forwarded-For": "10.0.0.2",
+                    "Remote-User": "attacker@example.com",
+                },
+            )
+
+    assert (
+        header_response.status_code,
+        header_response.json(),
+        response.status_code,
+    ) == (200, {"remote_user": None, "client_host": "10.0.0.2", "actor": None, "scheme": "https"}, 401)
+    assert response.json()["error"]["code"] == "proxy_auth_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_peer", "trusted_cidr"), [("10.0.0.2", "10.0.0.0/8"), ("2001:db8:1::2", "2001:db8:1::/64")]
+)
+async def test_trusted_header_mode_accepts_identity_from_trusted_raw_proxy(
+    app_instance,
+    monkeypatch,
+    raw_peer: str,
+    trusted_cidr: str,
+):
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
+    _set_dashboard_auth_env(
+        monkeypatch,
+        mode=DashboardAuthMode.TRUSTED_HEADER,
+        trust_proxy_headers=True,
+        trusted_proxy_cidrs=trusted_cidr,
+    )
+    _add_dashboard_proxy_header_echo_route(app_instance)
+
+    async with app_instance.router.lifespan_context(app_instance):
+        transport = ASGITransport(app=app_instance, client=(raw_peer, 50000))
+        async with AsyncClient(transport=transport, base_url="http://lb.example") as proxy_client:
+            headers = {
+                "X-Forwarded-For": "203.0.113.24",
+                "X-Forwarded-Proto": "https",
+                "Remote-User": "admin@example.com",
+            }
+            header_response = await proxy_client.get(
+                "/test/dashboard-proxy-header",
+                headers=headers,
+            )
+            response = await proxy_client.get("/api/settings", headers=headers)
+            session = await proxy_client.get("/api/dashboard-auth/session", headers=headers)
+
+    assert (
+        header_response.status_code,
+        header_response.json(),
+        response.status_code,
+    ) == (
+        200,
+        {
+            "remote_user": "admin@example.com",
+            "client_host": "203.0.113.24",
+            "actor": "admin@example.com",
+            "scheme": "https",
+        },
+        200,
+    )
+    assert session.status_code == 200
+    assert session.json()["authenticated"] is True
+    assert session.json()["authMode"] == "trusted_header"

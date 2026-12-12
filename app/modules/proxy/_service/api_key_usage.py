@@ -9,10 +9,12 @@ from typing import Any, Protocol, cast
 
 import anyio
 
+from app.core.balancer.types import UpstreamError
 from app.core.exceptions import ProxyAuthError, ProxyRateLimitError
 from app.core.openai.models import CompactResponsePayload
 from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import _await_task_deferring_cancellation
+from app.db.models import Account
 from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyInvalidError,
@@ -24,6 +26,7 @@ from app.modules.api_keys.service import (
 from app.modules.proxy._service.support import (
     _ApiKeyReservationTouchState,
     _consume_api_key_reservation_heartbeat_result,
+    _DeferredKeyedStreamHealthPenalty,
     _StreamSettlement,
     _WebSocketRequestState,
 )
@@ -66,6 +69,41 @@ async def _await_cleanup_through_cancellation(coro: Coroutine[Any, Any, None], *
         except Exception:
             logger.warning("%s failed after caller cancellation", label, exc_info=True)
         raise
+
+
+async def _record_retry_health(
+    proxy: Any,
+    request_state: _WebSocketRequestState | None,
+    account: Account,
+    error: UpstreamError,
+    code: str,
+    *,
+    model: str | None,
+    observed_at: float,
+) -> None:
+    if request_state is not None and request_state.api_key_reservation is not None:
+        request_state.deferred_keyed_stream_health.append(
+            _DeferredKeyedStreamHealthPenalty(account, error, code, model, observed_at)
+        )
+        return
+    await proxy._handle_stream_error(account, error, code, model=model)
+
+
+async def _flush_retry_health(proxy: Any, request_state: _WebSocketRequestState) -> None:
+    penalties, request_state.deferred_keyed_stream_health = request_state.deferred_keyed_stream_health, []
+    for penalty in penalties:
+        error = penalty.error_at_settlement(time.time())
+        if error is None:
+            continue
+        try:
+            await proxy._handle_stream_error(penalty.account, error, penalty.code, model=penalty.model)
+        except Exception:
+            logger.warning(
+                "Failed to write deferred retry health account_id=%s request_id=%s",
+                penalty.account.id,
+                request_state.request_id,
+                exc_info=True,
+            )
 
 
 class _ApiKeyUsageServiceProtocol(Protocol):
@@ -147,7 +185,26 @@ class _ApiKeyUsageMixin:
         request_state: _WebSocketRequestState,
     ) -> None:
         self._cancel_request_state_api_key_reservation_heartbeat(request_state)
-        await self._release_websocket_reservation(request_state.api_key_reservation)
+        reservation = request_state.api_key_reservation
+        if request_state.local_stream_reservation is not None:
+            # Claim before awaiting: a draining bridge terminal can overlap
+            # detach, and send failure can precede successful submit.
+            request_state.local_stream_reservation.take()
+            request_state.api_key_reservation = None
+            if reservation is None:
+                return
+        if not request_state.deferred_keyed_stream_health:
+            await self._release_websocket_reservation(reservation)
+            return
+
+        async def release_and_flush() -> None:
+            await self._release_websocket_reservation(reservation)
+            request_state.api_key_reservation = None
+            await _flush_retry_health(self, request_state)
+
+        _, cancellation = await _await_task_deferring_cancellation(asyncio.create_task(release_and_flush()))
+        if cancellation is not None:
+            raise cancellation
 
     async def _maybe_touch_api_key_reservation(
         self,

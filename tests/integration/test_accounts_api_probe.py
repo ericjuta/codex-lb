@@ -93,7 +93,7 @@ async def test_probe_refresh_failure_returns_structured_409(async_client, monkey
 async def test_probe_active_account_returns_snapshot(async_client, monkeypatch):
     captured: dict = {}
 
-    async def _fake_probe(self, *, access_token, chatgpt_account_id, model):
+    async def _fake_probe(self, *, access_token, chatgpt_account_id, model, route=None):
         captured["model"] = model
         captured["chatgpt_account_id"] = chatgpt_account_id
         # Do not capture the access token — only assert it was non-empty.
@@ -129,7 +129,7 @@ async def test_probe_active_account_returns_snapshot(async_client, monkeypatch):
 async def test_probe_uses_default_model_when_body_omitted(async_client, monkeypatch):
     captured: dict = {}
 
-    async def _fake_probe(self, *, access_token, chatgpt_account_id, model):  # noqa: ARG001
+    async def _fake_probe(self, *, access_token, chatgpt_account_id, model, route=None):  # noqa: ARG001
         captured["model"] = model
         return 200
 

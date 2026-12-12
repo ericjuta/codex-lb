@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.core import usage as usage_core
 from app.core.config.settings import get_settings
 from app.core.crypto import TokenEncryptor
-from app.core.usage.types import UsageWindowRow
-from app.core.utils.time import utcnow
+from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import UsageHistory
 from app.modules.accounts.mappers import build_account_summaries
+from app.modules.accounts.usage_time_rollup_read import LabeledWindow
 from app.modules.dashboard.builders import (
     build_dashboard_overview_summary,
     build_overview_timeframe,
@@ -21,6 +22,8 @@ from app.modules.dashboard.schemas import (
     DashboardOverviewResponse,
     DashboardOverviewTimeframeKey,
     DashboardProjectionsResponse,
+    DashboardRequestActivityDay,
+    DashboardRequestActivityResponse,
     DashboardUsageWindows,
     DepletionResponse,
 )
@@ -37,7 +40,9 @@ from app.modules.usage.depletion_service import (
     filter_depletion_history_since,
     prune_depletion_cache,
 )
-from app.modules.usage.mappers import usage_history_to_window_row
+from app.modules.usage.mappers import CurrentUsage, select_current_usage, usage_history_to_window_row
+
+_REQUEST_ACTIVITY_DAYS = 180
 
 
 def _parse_weekly_pace_working_days(value: str) -> set[int]:
@@ -68,14 +73,15 @@ class DashboardService:
         primary_usage = await self._repo.latest_usage_by_account("primary")
         secondary_usage = await self._repo.latest_usage_by_account("secondary")
         monthly_usage = await self._repo.latest_usage_by_account("monthly")
+        current = select_current_usage(accounts, primary_usage, secondary_usage, monthly_usage)
         limit_warmups_by_account = await self._repo.latest_limit_warmups_by_account(account_ids)
 
         account_summaries = sorted(
             build_account_summaries(
                 accounts=accounts,
-                primary_usage=primary_usage,
-                secondary_usage=secondary_usage,
-                monthly_usage=monthly_usage,
+                primary_usage=current.primary,
+                secondary_usage=current.secondary,
+                monthly_usage=current.monthly,
                 limit_warmups_by_account=limit_warmups_by_account,
                 encryptor=self._encryptor,
                 include_auth=False,
@@ -84,12 +90,7 @@ class DashboardService:
             reverse=True,
         )
 
-        primary_rows_raw = _rows_from_latest(primary_usage)
-        secondary_rows_raw = _rows_from_latest(secondary_usage)
-        primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
-            primary_rows_raw,
-            secondary_rows_raw,
-        )
+        primary_rows, secondary_rows = current.ordinary_rows()
 
         bucket_since = now - timedelta(minutes=overview_timeframe.window_minutes)
         bucket_query_since = align_bucket_window_start(
@@ -162,26 +163,43 @@ class DashboardService:
             trends=trends,
         )
 
+    async def get_request_activity(self, timezone_name: str | None = None) -> DashboardRequestActivityResponse:
+        captured_now = utcnow()
+        captured_now_utc = (
+            captured_now.replace(tzinfo=timezone.utc)
+            if captured_now.tzinfo is None
+            else captured_now.astimezone(timezone.utc)
+        )
+        timezone_info = _resolve_timezone(timezone_name)
+        local_now = captured_now_utc.astimezone(timezone_info)
+        start_date = local_now.date() - timedelta(days=_REQUEST_ACTIVITY_DAYS - 1)
+        windows = _request_activity_windows(
+            start_date,
+            local_now.date(),
+            timezone_info,
+            captured_now_utc.replace(tzinfo=None),
+        )
+        rows = await self._repo.aggregate_request_activity(windows)
+        return DashboardRequestActivityResponse(
+            days=[DashboardRequestActivityDay(date=row.date, requests=row.requests) for row in rows]
+        )
+
     async def get_projections(self) -> DashboardProjectionsResponse:
         now = utcnow()
         accounts = await self._repo.list_accounts()
         primary_usage = await self._repo.latest_usage_by_account("primary")
         secondary_usage = await self._repo.latest_usage_by_account("secondary")
         monthly_usage = await self._repo.latest_usage_by_account("monthly")
+        current = select_current_usage(accounts, primary_usage, secondary_usage, monthly_usage)
         account_summaries = build_account_summaries(
             accounts=accounts,
-            primary_usage=primary_usage,
-            secondary_usage=secondary_usage,
-            monthly_usage=monthly_usage,
+            primary_usage=current.primary,
+            secondary_usage=current.secondary,
+            monthly_usage=current.monthly,
             encryptor=self._encryptor,
             include_auth=False,
         )
-        primary_history, secondary_history = await _load_projection_histories(
-            self._repo,
-            primary_usage,
-            secondary_usage,
-            now,
-        )
+        primary_history, secondary_history = await _load_projection_histories(self._repo, current, now)
         pri_depletion, sec_depletion = _build_depletion_by_window(primary_history, secondary_history, now)
         settings = get_settings()
         dashboard_settings = await self._repo.get_settings()
@@ -203,18 +221,11 @@ class DashboardService:
 
 async def _load_projection_histories(
     repo: DashboardRepository,
-    primary_usage: dict[str, UsageHistory],
-    secondary_usage: dict[str, UsageHistory],
+    current: CurrentUsage,
     now: datetime,
 ) -> tuple[dict[str, list[UsageHistory]], dict[str, list[UsageHistory]]]:
-    # Compute depletion separately for primary-window and secondary-window
-    # accounts so the aggregate is not skewed by mixing different window durations.
-    primary_rows_raw = _rows_from_latest(primary_usage)
-    secondary_rows_raw = _rows_from_latest(secondary_usage)
-    primary_rows, _ = usage_core.normalize_weekly_only_rows(
-        primary_rows_raw,
-        secondary_rows_raw,
-    )
+    primary_usage, secondary_usage = current.primary, current.secondary
+    primary_rows, _ = current.ordinary_rows()
     normalized_primary_ids = {row.account_id for row in primary_rows}
     all_account_ids = set(primary_usage.keys()) | set(secondary_usage.keys())
 
@@ -222,8 +233,6 @@ async def _load_projection_histories(
     # window so we can issue at most 2 bulk queries instead of O(N).
     pri_fetch_ids: list[str] = []
     sec_fetch_ids: list[str] = []
-    pri_since = now
-    sec_since = now
     pri_cutoffs: dict[str, datetime] = {}
     sec_cutoffs: dict[str, datetime] = {}
     weekly_only_ids: set[str] = set()
@@ -236,16 +245,12 @@ async def _load_projection_histories(
             acct_since = now - timedelta(minutes=acct_window)
             pri_fetch_ids.append(account_id)
             pri_cutoffs[account_id] = acct_since
-            if acct_since < pri_since:
-                pri_since = acct_since
             if account_id in secondary_usage:
                 sec_entry = secondary_usage[account_id]
                 sec_window = sec_entry.window_minutes if sec_entry.window_minutes else 10080
                 s_since = now - timedelta(minutes=sec_window)
                 sec_fetch_ids.append(account_id)
                 sec_cutoffs[account_id] = s_since
-                if s_since < sec_since:
-                    sec_since = s_since
         elif account_id in primary_usage:
             weekly_only_ids.add(account_id)
             primary_entry = primary_usage[account_id]
@@ -258,22 +263,24 @@ async def _load_projection_histories(
             if use_primary_stream:
                 pri_fetch_ids.append(account_id)
                 pri_cutoffs[account_id] = acct_since
-                if acct_since < pri_since:
-                    pri_since = acct_since
             else:
                 sec_fetch_ids.append(account_id)
                 sec_cutoffs[account_id] = acct_since
-                if acct_since < sec_since:
-                    sec_since = acct_since
         else:
             sec_entry = secondary_usage[account_id]
             acct_window = sec_entry.window_minutes if sec_entry.window_minutes else 10080
             acct_since = now - timedelta(minutes=acct_window)
             sec_fetch_ids.append(account_id)
             sec_cutoffs[account_id] = acct_since
-            if acct_since < sec_since:
-                sec_since = acct_since
 
+    for account_id, since in current.history_since.items():
+        if account_id in pri_cutoffs:
+            pri_cutoffs[account_id] = max(pri_cutoffs[account_id], since)
+        if account_id in sec_cutoffs:
+            sec_cutoffs[account_id] = max(sec_cutoffs[account_id], since)
+
+    pri_since = min(pri_cutoffs.values(), default=now)
+    sec_since = min(sec_cutoffs.values(), default=now)
     all_pri_rows = await repo.bulk_usage_history_since(pri_fetch_ids, "primary", pri_since) if pri_fetch_ids else {}
     all_sec_rows = await repo.bulk_usage_history_since(sec_fetch_ids, "secondary", sec_since) if sec_fetch_ids else {}
 
@@ -348,10 +355,6 @@ def _build_depletion_by_window(
     return primary_depletion, secondary_depletion
 
 
-def _rows_from_latest(latest: dict[str, UsageHistory]) -> list[UsageWindowRow]:
-    return [usage_history_to_window_row(entry) for entry in latest.values()]
-
-
 def _should_use_weekly_primary_history(
     primary_entry: UsageHistory,
     secondary_entry: UsageHistory | None,
@@ -376,3 +379,33 @@ def _latest_recorded_at(
     if additional_ts is not None:
         timestamps.append(additional_ts)
     return max(timestamps) if timestamps else None
+
+
+def _resolve_timezone(timezone_name: str | None) -> ZoneInfo | timezone:
+    if not timezone_name:
+        return timezone.utc
+    try:
+        return ZoneInfo(timezone_name)
+    except (ValueError, ZoneInfoNotFoundError):
+        return timezone.utc
+
+
+def _local_midnight_to_utc_naive(value: date, timezone_info: ZoneInfo | timezone) -> datetime:
+    return to_utc_naive(datetime.combine(value, datetime.min.time(), tzinfo=timezone_info))
+
+
+def _request_activity_windows(
+    start_date: date,
+    end_date: date,
+    timezone_info: ZoneInfo | timezone,
+    captured_now_utc: datetime,
+) -> list[LabeledWindow]:
+    windows: list[LabeledWindow] = []
+    current_date = start_date
+    while current_date <= end_date:
+        day_start = _local_midnight_to_utc_naive(current_date, timezone_info)
+        next_day_start = _local_midnight_to_utc_naive(current_date + timedelta(days=1), timezone_info)
+        day_end = min(next_day_start, captured_now_utc) if current_date == end_date else next_day_start
+        windows.append((current_date.isoformat(), day_start, day_end))
+        current_date += timedelta(days=1)
+    return windows

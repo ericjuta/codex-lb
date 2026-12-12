@@ -231,7 +231,8 @@ async def lifespan(app: FastAPI):
             metrics_app,
             host="0.0.0.0",
             port=settings.metrics_port,
-            log_level="warning",
+            # The main server owns the process-wide loggers and their levels.
+            log_level=None,
             log_config=None,
         )
         metrics_server = uvicorn.Server(config)

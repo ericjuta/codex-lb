@@ -8,7 +8,12 @@ const ACCOUNT_LIST_SORT_STORAGE_KEY = "codex-lb-dashboard-account-list-sort";
 
 export type DashboardAccountViewMode = "cards" | "list";
 
+export const DASHBOARD_DISPLAY_MODE_STORAGE_KEY = "codex-lb-dashboard-display-mode";
+export type DashboardDisplayMode = "weeklyPace" | "requestHeatmap";
+
 type DashboardPreferencesState = {
+  dashboardDisplayMode: DashboardDisplayMode;
+  setDashboardDisplayMode: (mode: DashboardDisplayMode) => void;
   accountBurnrateEnabled: boolean;
   accountViewMode: DashboardAccountViewMode;
   accountListSort: AccountListSort;
@@ -69,6 +74,25 @@ function readStoredAccountListSort(): AccountListSort {
   return null;
 }
 
+function persistDashboardDisplayMode(mode: DashboardDisplayMode): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(DASHBOARD_DISPLAY_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Storage can be full or blocked. Keep the in-memory preference.
+  }
+}
+
+function readStoredDashboardDisplayMode(): DashboardDisplayMode | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const stored = window.localStorage.getItem(DASHBOARD_DISPLAY_MODE_STORAGE_KEY);
+  return stored === "weeklyPace" || stored === "requestHeatmap" ? stored : null;
+}
+
 function persistAccountBurnrateEnabled(enabled: boolean): void {
   if (typeof window === "undefined") {
     return;
@@ -98,6 +122,7 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
   accountBurnrateEnabled: true,
   accountViewMode: "cards",
   accountListSort: null,
+  dashboardDisplayMode: "weeklyPace",
   initialized: false,
   initializePreferences: () => {
     const accountBurnrateEnabled = readStoredAccountBurnrateEnabled() ?? true;
@@ -106,7 +131,9 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
     persistAccountBurnrateEnabled(accountBurnrateEnabled);
     persistAccountViewMode(accountViewMode);
     persistAccountListSort(accountListSort);
-    set({ accountBurnrateEnabled, accountViewMode, accountListSort, initialized: true });
+    const dashboardDisplayMode = readStoredDashboardDisplayMode() ?? "weeklyPace";
+    persistDashboardDisplayMode(dashboardDisplayMode);
+    set({ accountBurnrateEnabled, accountViewMode, accountListSort, dashboardDisplayMode, initialized: true });
   },
   setAccountBurnrateEnabled: (enabled) => {
     persistAccountBurnrateEnabled(enabled);
@@ -119,5 +146,9 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
   setAccountListSort: (sort) => {
     persistAccountListSort(sort);
     set({ accountListSort: sort, initialized: true });
+  },
+  setDashboardDisplayMode: (mode) => {
+    persistDashboardDisplayMode(mode);
+    set({ dashboardDisplayMode: mode, initialized: true });
   },
 }));

@@ -4,12 +4,14 @@ import {
   DEFAULT_OVERVIEW_TIMEFRAME,
   DashboardOverviewSchema,
   DashboardProjectionsSchema,
+  RequestActivityResponseSchema,
   RequestLogFilterOptionsSchema,
   RequestLogsResponseSchema,
   type OverviewTimeframe,
 } from "@/features/dashboard/schemas";
 
 const DASHBOARD_PATH = "/api/dashboard";
+const REQUEST_ACTIVITY_PATH = `${DASHBOARD_PATH}/request-activity`;
 const REQUEST_LOGS_PATH = "/api/request-logs";
 
 export type RequestLogsListFilters = {
@@ -36,6 +38,10 @@ export type DashboardOverviewParams = {
   timeframe?: OverviewTimeframe;
 };
 
+export type DashboardRequestActivityParams = {
+  timezone?: string;
+};
+
 function appendMany(params: URLSearchParams, key: string, values?: string[]): void {
   if (!values || values.length === 0) {
     return;
@@ -55,6 +61,15 @@ export function getDashboardOverview(params: DashboardOverviewParams = {}) {
 
 export function getDashboardProjections() {
   return get(`${DASHBOARD_PATH}/projections`, DashboardProjectionsSchema);
+}
+
+export function getDashboardRequestActivity(params: DashboardRequestActivityParams = {}) {
+  const query = new URLSearchParams();
+  if (params.timezone) {
+    query.set("timezone", params.timezone);
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  return get(`${REQUEST_ACTIVITY_PATH}${suffix}`, RequestActivityResponseSchema);
 }
 
 export function getRequestLogs(params: RequestLogsListFilters = {}) {

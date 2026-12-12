@@ -36,6 +36,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
+    is_upstream_message_too_big_close_code,
 )
 from app.core.errors import (
     PREVIOUS_RESPONSE_STALE_CODE as PREVIOUS_RESPONSE_STALE_CODE,
@@ -487,7 +488,9 @@ def _classify_upstream_close(
     close_code: int | None,
     *,
     response_events_seen: int,
-) -> Literal["transient", "rejected"]:
+) -> Literal["transient", "rejected", "payload_too_large"]:
+    if is_upstream_message_too_big_close_code(close_code):
+        return "payload_too_large"
     if close_code == 1000 and response_events_seen == 0:
         return "rejected"
     return "transient"

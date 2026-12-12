@@ -37,8 +37,6 @@ async def test_stream_proxy_error_preserves_upstream_diagnostic_markers():
         event
         async for event in _stream_proxy_errors_as_response_failed(
             stream(),
-            owns_reservation=False,
-            reservation=None,
         )
     ]
 

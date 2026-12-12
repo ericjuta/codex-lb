@@ -12,6 +12,7 @@ from app.core import usage as usage_core
 from app.core.config.settings import get_settings
 from app.core.usage.live_hub import register_live_usage_publisher
 from app.core.usage.live_snapshots import LiveRateLimitSnapshot, LiveUsageWindow
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.time import utcnow
 from app.db.models import Account
 from app.db.session import get_background_session
@@ -108,15 +109,40 @@ class LiveUsageIngestor:
     async def stop(self) -> None:
         consumer = self._consumer
         self._consumer = None
+        failures: list[BaseException] = []
+        cancellation = await self._cancel_and_join(consumer, failures)
+        # The final write can schedule invalidation while closing its session,
+        # so read the trailing task only after the consumer has been joined.
         trailing = self._trailing_invalidation
         self._trailing_invalidation = None
-        for task in (consumer, trailing):
-            if task is not None:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+        cancellation = await self._cancel_and_join(trailing, failures) or cancellation
+        # Cancellation of stop() wins, so a failure is logged instead of raised.
+        for failure in failures[0 if cancellation is not None else 1 :]:
+            logger.warning("Live usage task failed during shutdown", exc_info=failure)
+        if cancellation is not None:
+            raise cancellation
+        if failures:
+            raise failures[0]
+
+    @staticmethod
+    async def _cancel_and_join(
+        task: asyncio.Task[None] | None, failures: list[BaseException]
+    ) -> asyncio.CancelledError | None:
+        """Join ``task``; return the cancellation of the caller it deferred, if any."""
+        if task is None:
+            return None
+        task.cancel()
+        cancellation = await _await_cleanup_deferring_cancellation(asyncio.wait({task}))
+        if not task.cancelled() and (failure := task.exception()) is not None:
+            failures.append(failure)
+        return cancellation
+
+    @staticmethod
+    def _stop_requested() -> bool:
+        # Session cleanup may consume CancelledError, so a stopping consumer
+        # checks the pending request instead of relying on the exception.
+        task = asyncio.current_task()
+        return task is not None and task.cancelling() > 0
 
     def _should_skip(self, account_id: str, snapshot: LiveRateLimitSnapshot) -> bool:
         last = self._last_write.get(account_id)
@@ -128,7 +154,8 @@ class LiveUsageIngestor:
         return time.monotonic() - written_at < self._write_min_interval_seconds
 
     async def _run(self) -> None:
-        while True:
+        # A stopped writer must not go back to waiting on an empty queue.
+        while not self._stop_requested():
             item = await self._queue.get()
             try:
                 await self._ingest(item)
@@ -146,7 +173,7 @@ class LiveUsageIngestor:
         account_id = item.account_id
         if account_id is None:
             account_id = await self._resolve_account_id(item.chatgpt_account_id)
-        if account_id is None:
+        if account_id is None or self._stop_requested():
             return
         if self._should_skip(account_id, item.snapshot):
             return
@@ -155,15 +182,13 @@ class LiveUsageIngestor:
         primary = snapshot.primary
         secondary = snapshot.secondary
         monthly: LiveUsageWindow | None = None
-        # Mirror the poller's write-time normalization: a lone primary window
-        # with the monthly duration is the monthly-only free-plan shape and
-        # belongs in the monthly slot, not the primary one.
+        # As in polling, a zero-duration secondary is only a placeholder.
         if (
             primary is not None
-            and secondary is None
-            and primary.window_minutes == usage_core.DEFAULT_WINDOW_MINUTES_MONTHLY
+            and (secondary is None or secondary.window_minutes == 0)
+            and usage_core.is_monthly_window_minutes(primary.window_minutes)
         ):
-            monthly, primary = primary, None
+            monthly, primary, secondary = primary, None, None
         async with get_background_session() as session:
             repo = UsageRepository(session)
             if primary is not None:
@@ -213,6 +238,9 @@ class LiveUsageIngestor:
                     recorded_at=item.observed_at,
                 )
         self._last_write[account_id] = (_fingerprint(snapshot), time.monotonic())
+        # Do not start optional cache work that stop() would then wait for.
+        if self._stop_requested():
+            return
         await self._invalidate_caches_throttled()
 
     async def _invalidate_caches_throttled(self) -> None:

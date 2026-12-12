@@ -2,9 +2,12 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import { createElement, type PropsWithChildren } from "react";
-import { describe, expect, it } from "vitest";
-
-import { useDashboard } from "@/features/dashboard/hooks/use-dashboard";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  useDashboard,
+  useDashboardRequestActivity,
+} from "@/features/dashboard/hooks/use-dashboard";
+import { getBrowserReportsTimeZone } from "@/features/reports/date";
 import { server } from "@/test/mocks/server";
 
 function createTestQueryClient(): QueryClient {
@@ -24,7 +27,19 @@ function createWrapper(queryClient: QueryClient) {
   };
 }
 
+vi.mock("@/features/reports/date", () => ({
+  getBrowserReportsTimeZone: vi.fn(() => "America/Los_Angeles"),
+}));
+
+const getBrowserReportsTimeZoneMock = vi.mocked(getBrowserReportsTimeZone);
+
 describe("useDashboard", () => {
+  beforeEach(() => {
+    getBrowserReportsTimeZoneMock.mockReset();
+    getBrowserReportsTimeZoneMock.mockReturnValue("America/Los_Angeles");
+  });
+
+
   it("loads dashboard overview via MSW and configures 30s refetch", async () => {
     const queryClient = createTestQueryClient();
     const { result } = renderHook(() => useDashboard("30d"), {
@@ -102,5 +117,97 @@ describe("useDashboard", () => {
     });
 
     await waitFor(() => expect(result.current.isError).toBe(true));
+  });
+
+  it("keeps request activity lazy until heatmap mode is enabled", async () => {
+    let requestCount = 0;
+    server.use(
+      http.get("/api/dashboard/request-activity", () => {
+        requestCount += 1;
+        return HttpResponse.json({ days: [] });
+      }),
+    );
+
+    const queryClient = createTestQueryClient();
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useDashboardRequestActivity(enabled),
+      {
+        initialProps: { enabled: false },
+        wrapper: createWrapper(queryClient),
+      },
+    );
+
+    expect(result.current.isPending).toBe(true);
+    expect(requestCount).toBe(0);
+
+    rerender({ enabled: true });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(requestCount).toBe(1);
+  });
+
+  it("forwards the browser timezone, keys its cache by timezone, and polls every 60 seconds", async () => {
+    const requestedTimezones: Array<string | null> = [];
+    server.use(
+      http.get("/api/dashboard/request-activity", ({ request }) => {
+        requestedTimezones.push(new URL(request.url).searchParams.get("timezone"));
+        return HttpResponse.json({ days: [] });
+      }),
+    );
+
+    const queryClient = createTestQueryClient();
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => useDashboardRequestActivity(enabled),
+      {
+        initialProps: { enabled: true },
+        wrapper: createWrapper(queryClient),
+      },
+    );
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    const firstQuery = queryClient.getQueryCache().find({
+      queryKey: ["dashboard", "request-activity", "America/Los_Angeles"],
+    });
+    expect(firstQuery).toBeDefined();
+    expect(firstQuery?.options).toMatchObject({ refetchInterval: 60_000 });
+    expect(requestedTimezones).toEqual(["America/Los_Angeles"]);
+
+    getBrowserReportsTimeZoneMock.mockReturnValue("America/New_York");
+    rerender({ enabled: true });
+
+    await waitFor(() => expect(requestedTimezones).toEqual([
+      "America/Los_Angeles",
+      "America/New_York",
+    ]));
+    expect(
+      queryClient.getQueryCache().find({
+        queryKey: ["dashboard", "request-activity", "America/New_York"],
+      }),
+    ).toBeDefined();
+  });
+
+  it("uses UTC consistently when browser timezone detection is unavailable", async () => {
+    const requestedTimezones: Array<string | null> = [];
+    getBrowserReportsTimeZoneMock.mockReturnValue(undefined);
+    server.use(
+      http.get("/api/dashboard/request-activity", ({ request }) => {
+        requestedTimezones.push(new URL(request.url).searchParams.get("timezone"));
+        return HttpResponse.json({ days: [] });
+      }),
+    );
+
+    const queryClient = createTestQueryClient();
+    const { result } = renderHook(() => useDashboardRequestActivity(true), {
+      wrapper: createWrapper(queryClient),
+    });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(requestedTimezones).toEqual(["UTC"]);
+    expect(
+      queryClient.getQueryCache().find({
+        queryKey: ["dashboard", "request-activity", "UTC"],
+      }),
+    ).toBeDefined();
   });
 });

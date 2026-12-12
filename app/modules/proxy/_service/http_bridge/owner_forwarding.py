@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, AsyncIterator, Mapping, TypeVar
+from contextlib import aclosing
+from typing import Any, AsyncGenerator, Mapping, TypeVar
 
 import aiohttp
 
@@ -97,6 +98,7 @@ from app.modules.proxy._service.support import (
     _event_type_from_payload,
     _HTTPBridgeOwnerForward,
     _HTTPBridgeSessionKey,
+    _LocalStreamReservation,
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
 )
@@ -276,13 +278,14 @@ class _HTTPBridgeOwnerForwardingMixin:
         payload: ResponsesRequest,
         headers: Mapping[str, str],
         api_key_reservation: ApiKeyUsageReservationData | None,
+        local_reservation: _LocalStreamReservation | None = None,
         codex_session_affinity: bool,
         proxy_request_budget_seconds: float,
         downstream_turn_state: str | None,
         request_started_at: float,
         proxy_api_authorization: str | None,
         client_ip: str | None = None,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         current_instance, _ = _normalized_http_bridge_instance_ring(_service_get_settings())
         incoming_turn_state = _sticky_key_from_turn_state_header(headers)
         forwarded_turn_state = incoming_turn_state or downstream_turn_state
@@ -320,7 +323,8 @@ class _HTTPBridgeOwnerForwardingMixin:
         forwarded_any = False
         forwarded_response_id: str | None = None
         try:
-            async for event_block in self._http_bridge_owner_client.stream_responses(
+            owner_stream = self._http_bridge_owner_client.stream_responses(
+                on_handoff=local_reservation.take if local_reservation is not None else None,
                 owner_endpoint=owner_forward.owner_endpoint,
                 payload=payload,
                 headers=forward_headers,
@@ -329,14 +333,16 @@ class _HTTPBridgeOwnerForwardingMixin:
                 proxy_request_budget_seconds=proxy_request_budget_seconds,
                 on_response_wait=_signal_propagated_capacity_startup_wait,
                 on_response_ready=_signal_propagated_capacity_startup_ready,
-            ):
-                forwarded_any = True
-                event_payload = parse_sse_data_json(event_block)
-                event_type = _event_type_from_payload(None, event_payload)
-                forwarded_response_id = _websocket_response_id(None, event_payload) or forwarded_response_id
-                if event_type == "response.failed" and forwarded_response_id is None:
-                    forwarded_response_id = get_request_id()
-                yield event_block
+            )
+            async with aclosing(owner_stream):
+                async for event_block in owner_stream:
+                    forwarded_any = True
+                    event_payload = parse_sse_data_json(event_block)
+                    event_type = _event_type_from_payload(None, event_payload)
+                    forwarded_response_id = _websocket_response_id(None, event_payload) or forwarded_response_id
+                    if event_type == "response.failed" and forwarded_response_id is None:
+                        forwarded_response_id = get_request_id()
+                    yield event_block
         except OwnerForwardRelayFailure as exc:
             if PROMETHEUS_AVAILABLE and bridge_owner_forward_total is not None:
                 bridge_owner_forward_total.labels(outcome="fail").inc()

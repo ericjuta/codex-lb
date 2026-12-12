@@ -10,6 +10,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config.settings import get_settings
+from app.core.socket_peer import raw_socket_peer_host
 from app.core.utils.time import utcnow
 from app.db.models import BridgeRingMember
 from app.db.session import get_session
@@ -29,6 +30,13 @@ def _is_internal_client_host(client_host: str | None) -> bool:
     except ValueError:
         return False
     return address.is_loopback
+
+
+def _require_internal_client(request: Request) -> None:
+    """Require both a loopback socket peer and a loopback resolved client."""
+    client_host = request.client.host if request.client is not None else None
+    if not (_is_internal_client_host(raw_socket_peer_host(request)) and _is_internal_client_host(client_host)):
+        raise HTTPException(status_code=403, detail="Internal access required")
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -97,9 +105,7 @@ async def health_ready() -> HealthCheckResponse:
 
 @router.post("/internal/drain/start", include_in_schema=False)
 async def start_internal_drain(request: Request) -> HealthCheckResponse:
-    client_host = request.client.host if request.client is not None else None
-    if not _is_internal_client_host(client_host):
-        raise HTTPException(status_code=403, detail="Internal access required")
+    _require_internal_client(request)
 
     import app.core.shutdown as shutdown_state
 
@@ -115,9 +121,7 @@ async def start_internal_drain(request: Request) -> HealthCheckResponse:
 
 @router.post("/internal/drain/stop", include_in_schema=False)
 async def stop_internal_drain(request: Request) -> HealthCheckResponse:
-    client_host = request.client.host if request.client is not None else None
-    if not _is_internal_client_host(client_host):
-        raise HTTPException(status_code=403, detail="Internal access required")
+    _require_internal_client(request)
 
     import app.core.shutdown as shutdown_state
 
@@ -129,9 +133,7 @@ async def stop_internal_drain(request: Request) -> HealthCheckResponse:
 
 @router.get("/internal/drain/status", include_in_schema=False)
 async def internal_drain_status(request: Request) -> HealthCheckResponse:
-    client_host = request.client.host if request.client is not None else None
-    if not _is_internal_client_host(client_host):
-        raise HTTPException(status_code=403, detail="Internal access required")
+    _require_internal_client(request)
 
     import app.core.shutdown as shutdown_state
 

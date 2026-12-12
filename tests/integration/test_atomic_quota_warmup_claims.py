@@ -92,7 +92,7 @@ async def test_concurrent_warm_now_sends_at_most_one_probe_within_count_budget(m
 
     probes: list[str] = []
 
-    async def fake_send(self, *, account, model, request_id):
+    async def fake_send(self, *, account, model, request_id, route_trace=None):
         del self, model, request_id
         probes.append(account.id)
         return WarmupUsage(input_tokens=3, output_tokens=1, cached_input_tokens=0, reasoning_tokens=None)
@@ -275,7 +275,7 @@ async def test_claim_refuses_spent_credit_budget_after_stale_gate_read(monkeypat
         del self, settings, account, model, force_probe
         return True, "ready"
 
-    async def fail_send(self, *, account, model, request_id):
+    async def fail_send(self, *, account, model, request_id, route_trace=None):
         del self, account, model, request_id
         raise AssertionError("claim must refuse the spent credit budget before any probe is sent")
 

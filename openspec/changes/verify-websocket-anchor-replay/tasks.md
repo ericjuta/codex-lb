@@ -1,0 +1,2 @@
+- [x] 1. Track and persist coverage and guard replay.
+- [x] 2. Verify denied and recovered replay.

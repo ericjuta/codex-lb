@@ -108,6 +108,7 @@ _BOOTSTRAP_AVAILABLE_IN_PLANS = frozenset(
         "free",
         "free_workspace",
         "quorum",
+        "self_serve_business_prolite",
         "self_serve_business_usage_based",
         "enterprise_cbp_usage_based",
     }
@@ -116,6 +117,8 @@ _BOOTSTRAP_AVAILABLE_IN_PLANS = frozenset(
 _BOOTSTRAP_CORE_AVAILABLE_IN_PLANS = frozenset(
     plan for plan in _BOOTSTRAP_AVAILABLE_IN_PLANS if plan not in {"free", "free_workspace", "k12"}
 )
+
+_BOOTSTRAP_GPT56_AVAILABLE_IN_PLANS = _BOOTSTRAP_AVAILABLE_IN_PLANS - {"self_serve_business_prolite"}
 
 _BOOTSTRAP_GPT6_AVAILABLE_IN_PLANS = frozenset(
     {
@@ -444,6 +447,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
     _bootstrap_model(
         "gpt-5.6-sol",
         "GPT-5.6-Sol",
+        available_in_plans=_BOOTSTRAP_GPT56_AVAILABLE_IN_PLANS,
         prefer_websockets=True,
         minimal_client_version="0.144.0",
         context_window=372_000,
@@ -458,6 +462,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
     _bootstrap_model(
         "gpt-5.6-terra",
         "GPT-5.6-Terra",
+        available_in_plans=_BOOTSTRAP_GPT56_AVAILABLE_IN_PLANS,
         prefer_websockets=True,
         minimal_client_version="0.144.0",
         context_window=372_000,
@@ -472,6 +477,7 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
     _bootstrap_model(
         "gpt-5.6-luna",
         "GPT-5.6-Luna",
+        available_in_plans=_BOOTSTRAP_GPT56_AVAILABLE_IN_PLANS,
         prefer_websockets=True,
         minimal_client_version="0.144.0",
         context_window=372_000,

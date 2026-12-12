@@ -6,6 +6,7 @@ import json
 import logging
 import math
 from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing, asynccontextmanager
 from typing import Any, AsyncIterator, Mapping, TypeVar, cast
 from uuid import uuid4
 
@@ -51,6 +52,7 @@ from app.core.openai.requests import (
 )
 from app.core.types import JsonValue
 from app.core.utils.request_id import ensure_request_id, ensure_request_scope_id
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.db.models import (
     StickySessionKind,
@@ -149,6 +151,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
+    _LocalStreamReservation,
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
     _WebSocketRequestState,
@@ -205,6 +208,7 @@ from app.modules.proxy.fresh_resend_safety import (
 from app.modules.proxy.helpers import (
     _normalize_error_code,
 )
+from app.modules.proxy.request_policy import retain_configuration_update_effort
 
 logger = logging.getLogger("app.modules.proxy.service")
 T = TypeVar("T")
@@ -574,6 +578,7 @@ class _HTTPBridgeStreamingMixin:
         openai_cache_affinity: bool = False,
         api_key: ApiKeyData | None = None,
         api_key_reservation: ApiKeyUsageReservationData | None = None,
+        local_reservation: _LocalStreamReservation | None = None,
         suppress_text_done_events: bool = False,
         downstream_turn_state: str | None = None,
         forwarded_request: bool = False,
@@ -597,6 +602,7 @@ class _HTTPBridgeStreamingMixin:
             openai_cache_affinity=openai_cache_affinity,
             api_key=api_key,
             api_key_reservation=api_key_reservation,
+            local_reservation=local_reservation,
             suppress_text_done_events=suppress_text_done_events,
             downstream_turn_state=downstream_turn_state,
             forwarded_request=forwarded_request,
@@ -621,6 +627,7 @@ class _HTTPBridgeStreamingMixin:
         openai_cache_affinity: bool,
         api_key: ApiKeyData | None,
         api_key_reservation: ApiKeyUsageReservationData | None,
+        local_reservation: _LocalStreamReservation | None = None,
         suppress_text_done_events: bool,
         downstream_turn_state: str | None = None,
         forwarded_request: bool = False,
@@ -678,8 +685,8 @@ class _HTTPBridgeStreamingMixin:
             )
             runtime_config = dataclasses.replace(runtime_config, enabled=False)
         if not runtime_config.enabled:
-            stream_with_retry = cast(Callable[..., AsyncIterator[str]], self._stream_with_retry)
-            async for line in stream_with_retry(
+            stream_with_retry = cast(Callable[..., AsyncGenerator[str, None]], self._stream_with_retry)
+            retry_stream = stream_with_retry(
                 payload,
                 headers,
                 codex_session_affinity=codex_session_affinity,
@@ -687,19 +694,22 @@ class _HTTPBridgeStreamingMixin:
                 openai_cache_affinity=openai_cache_affinity,
                 api_key=api_key,
                 api_key_reservation=api_key_reservation,
+                local_reservation=local_reservation,
                 suppress_text_done_events=suppress_text_done_events,
                 request_transport=_REQUEST_TRANSPORT_HTTP,
                 rewritten_file_account_id=rewritten_file_account_id,
                 upstream_stream_transport_override=force_upstream_stream_transport,
                 client_ip=client_ip,
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
-            ):
-                yield line
+            )
+            async with aclosing(retry_stream):
+                async for line in retry_stream:
+                    yield line
             return
 
         request_scope_id = ensure_request_scope_id()
         try:
-            async for line in self._stream_via_http_bridge(
+            bridge_stream = self._stream_via_http_bridge(
                 payload,
                 headers,
                 codex_session_affinity=codex_session_affinity,
@@ -707,6 +717,7 @@ class _HTTPBridgeStreamingMixin:
                 openai_cache_affinity=openai_cache_affinity,
                 api_key=api_key,
                 api_key_reservation=api_key_reservation,
+                local_reservation=local_reservation,
                 suppress_text_done_events=suppress_text_done_events,
                 idle_ttl_seconds=runtime_config.idle_ttl_seconds,
                 codex_idle_ttl_seconds=runtime_config.codex_idle_ttl_seconds,
@@ -725,8 +736,10 @@ class _HTTPBridgeStreamingMixin:
                 enforce_openai_sdk_contract=enforce_openai_sdk_contract,
                 capacity_startup_wait_event=capacity_startup_wait_event,
                 capacity_startup_ready_event=capacity_startup_ready_event,
-            ):
-                yield line
+            )
+            async with aclosing(bridge_stream):
+                async for line in bridge_stream:
+                    yield line
         finally:
             with anyio.CancelScope(shield=True):
                 await _release_http_bridge_unanchored_handoffs_for_request(
@@ -744,6 +757,7 @@ class _HTTPBridgeStreamingMixin:
         openai_cache_affinity: bool,
         api_key: ApiKeyData | None,
         api_key_reservation: ApiKeyUsageReservationData | None,
+        local_reservation: _LocalStreamReservation | None = None,
         suppress_text_done_events: bool,
         idle_ttl_seconds: float,
         codex_idle_ttl_seconds: float,
@@ -767,6 +781,7 @@ class _HTTPBridgeStreamingMixin:
         request_id = ensure_request_id()
         dashboard_settings = await _service_get_settings_cache().get()
         runtime_config = _http_bridge_runtime_config(dashboard_settings, _service_get_settings())
+        retain_configuration_update_effort(payload)
         bridge_payload = payload.to_payload()
         bridge_client_metadata = _response_create_client_metadata(
             bridge_payload,
@@ -803,9 +818,34 @@ class _HTTPBridgeStreamingMixin:
                     request_id=request_id,
                     client_ip=client_ip,
                 )
+            request_state.local_stream_reservation = local_reservation
             request_state.capacity_startup_wait_event = capacity_startup_wait_event
             request_state.capacity_startup_ready_event = capacity_startup_ready_event
             return request_state, text_data
+
+        @asynccontextmanager
+        async def prepare_recovery(
+            recovery: ResponsesRequest,
+        ) -> AsyncIterator[tuple[_WebSocketRequestState, str]]:
+            # A recovery reservation is independent of the initial attempt.
+            # Until submit succeeds, preparation and admission can both fail.
+            if api_key is None or api_key_reservation is None:
+                yield prepare_bridge_request(recovery)
+                return
+            replacement = await self._reserve_websocket_api_key_usage(
+                api_key,
+                request_model=recovery.model,
+                request_service_tier=_normalize_service_tier_value(dict(recovery.to_payload()).get("service_tier")),
+                request_usage_budget=estimate_api_key_request_usage(recovery),
+            )
+            owner = _LocalStreamReservation(replacement) if replacement is not None else None
+            try:
+                state, text = prepare_bridge_request(recovery, reservation=replacement)
+                state.local_stream_reservation = owner
+                yield state, text
+            finally:
+                if owner is not None and (unassigned := owner.take()) is not None:
+                    await self._release_websocket_reservation(unassigned)
 
         incoming_turn_state_header = _sticky_key_from_turn_state_header(headers) if not forwarded_request else None
         incoming_session_header = _sticky_key_from_session_header(headers) if not forwarded_request else None
@@ -1234,7 +1274,8 @@ class _HTTPBridgeStreamingMixin:
             )
             forwarded_any = False
             try:
-                async for line in self._forward_http_bridge_request_to_owner(
+                forwarded_stream = self._forward_http_bridge_request_to_owner(
+                    local_reservation=local_reservation,
                     owner_forward=session_or_forward,
                     payload=effective_payload,
                     headers=headers,
@@ -1245,9 +1286,11 @@ class _HTTPBridgeStreamingMixin:
                     request_started_at=request_state.started_at,
                     proxy_api_authorization=proxy_api_authorization,
                     client_ip=client_ip,
-                ):
-                    forwarded_any = True
-                    yield line
+                )
+                async with aclosing(forwarded_stream):
+                    async for line in forwarded_stream:
+                        forwarded_any = True
+                        yield line
                 return
             except ProxyResponseError as exc:
                 if forwarded_any:
@@ -1385,57 +1428,34 @@ class _HTTPBridgeStreamingMixin:
                         session,
                         request_scope_id=owner_recovery_scope_id,
                     )
-                retry_request_state: _WebSocketRequestState | None = None
                 try:
-                    retry_api_key_reservation = api_key_reservation
-                    retry_reservation_reacquired = False
-                    if api_key is not None and api_key_reservation is not None:
-                        retry_api_key_reservation = await self._reserve_websocket_api_key_usage(
-                            api_key,
-                            request_model=recovery_payload.model,
-                            request_service_tier=_normalize_service_tier_value(
-                                dict(recovery_payload.to_payload()).get("service_tier"),
-                            ),
-                            request_usage_budget=estimate_api_key_request_usage(recovery_payload),
+                    async with prepare_recovery(recovery_payload) as (retry_request_state, retry_text_data):
+                        retry_request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
+                        retry_request_state.affinity_policy = affinity
+                        if downstream_turn_state is not None:
+                            retry_request_state.session_id = _normalize_session_id(downstream_turn_state)
+                        retry_request_state.transport = _REQUEST_TRANSPORT_HTTP
+                        retry_request_state.request_stage = "reattach"
+                        retry_request_state.preferred_account_id = request_state.preferred_account_id
+
+                        recovery_events = self._stream_http_bridge_session_events(
+                            session,
+                            request_state=retry_request_state,
+                            text_data=retry_text_data,
+                            queue_limit=queue_limit,
+                            propagate_http_errors=propagate_http_errors,
+                            downstream_turn_state=downstream_turn_state,
+                            request_deadline=request_deadline,
                         )
-                        retry_reservation_reacquired = True
-
-                    retry_request_state, retry_text_data = prepare_bridge_request(
-                        recovery_payload,
-                        reservation=retry_api_key_reservation,
-                    )
-                    retry_request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
-                    retry_request_state.affinity_policy = affinity
-                    if downstream_turn_state is not None:
-                        retry_request_state.session_id = _normalize_session_id(downstream_turn_state)
-                    retry_request_state.transport = _REQUEST_TRANSPORT_HTTP
-                    retry_request_state.request_stage = "reattach"
-                    retry_request_state.preferred_account_id = request_state.preferred_account_id
-
-                    async for event_block in self._stream_http_bridge_session_events(
-                        session,
-                        request_state=retry_request_state,
-                        text_data=retry_text_data,
-                        queue_limit=queue_limit,
-                        propagate_http_errors=propagate_http_errors,
-                        downstream_turn_state=downstream_turn_state,
-                        request_deadline=request_deadline,
-                    ):
-                        yield event_block
-                except BaseException:
-                    if retry_reservation_reacquired and retry_api_key_reservation is not None:
-                        await self._release_websocket_reservation(retry_api_key_reservation)
-                    raise
+                        async with aclosing(recovery_events):
+                            async for event_block in recovery_events:
+                                yield event_block
                 finally:
                     if owner_recovery_scope_id is not None:
                         _release_http_bridge_unanchored_handoff(
                             session,
                             request_scope_id=owner_recovery_scope_id,
                         )
-                    if retry_request_state is not None:
-                        with anyio.CancelScope(shield=True):
-                            await self._detach_http_bridge_request(session, request_state=retry_request_state)
-                            session.last_used_at = _service_time().monotonic()
                 return
         session = session_or_forward
         if (
@@ -2022,51 +2042,26 @@ class _HTTPBridgeStreamingMixin:
                     request_scope_id=local_recovery_scope_id,
                 )
             try:
-                retry_api_key_reservation = api_key_reservation
-                retry_reservation_reacquired = False
-                if api_key is not None and api_key_reservation is not None:
-                    retry_api_key_reservation = await self._reserve_websocket_api_key_usage(
-                        api_key,
-                        request_model=retry_payload.model,
-                        request_service_tier=_normalize_service_tier_value(
-                            dict(retry_payload.to_payload()).get("service_tier"),
-                        ),
-                        request_usage_budget=estimate_api_key_request_usage(retry_payload),
+                async with prepare_recovery(retry_payload) as (retry_request_state, retry_text_data):
+                    retry_request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
+                    if downstream_turn_state is not None:
+                        retry_request_state.session_id = _normalize_session_id(downstream_turn_state)
+                    retry_request_state.transport = _REQUEST_TRANSPORT_HTTP
+                    retry_request_state.request_stage = retry_request_stage
+                    retry_request_state.preferred_account_id = retry_preferred_account_id
+
+                    retry_events: AsyncGenerator[str, None] = self._stream_http_bridge_session_events(
+                        session,
+                        request_state=retry_request_state,
+                        text_data=retry_text_data,
+                        queue_limit=queue_limit,
+                        propagate_http_errors=propagate_http_errors,
+                        downstream_turn_state=downstream_turn_state,
+                        request_deadline=request_deadline,
                     )
-                    retry_reservation_reacquired = True
-
-                retry_request_state, retry_text_data = prepare_bridge_request(
-                    retry_payload,
-                    reservation=retry_api_key_reservation,
-                )
-                retry_request_state.enforce_openai_sdk_contract = enforce_openai_sdk_contract
-                if downstream_turn_state is not None:
-                    retry_request_state.session_id = _normalize_session_id(downstream_turn_state)
-                retry_request_state.transport = _REQUEST_TRANSPORT_HTTP
-                retry_request_state.request_stage = retry_request_stage
-                retry_request_state.preferred_account_id = retry_preferred_account_id
-
-                retry_events: AsyncGenerator[str, None] = self._stream_http_bridge_session_events(
-                    session,
-                    request_state=retry_request_state,
-                    text_data=retry_text_data,
-                    queue_limit=queue_limit,
-                    propagate_http_errors=propagate_http_errors,
-                    downstream_turn_state=downstream_turn_state,
-                    request_deadline=request_deadline,
-                )
-                try:
-                    async for event_block in retry_events:
-                        yield event_block
-                finally:
-                    try:
-                        await retry_events.aclose()
-                    except Exception:
-                        pass
-            except BaseException:
-                if retry_reservation_reacquired and retry_api_key_reservation is not None:
-                    await self._release_websocket_reservation(retry_api_key_reservation)
-                raise
+                    async with aclosing(retry_events):
+                        async for event_block in retry_events:
+                            yield event_block
             finally:
                 if local_recovery_scope_id is not None:
                     _release_http_bridge_unanchored_handoff(
@@ -2190,15 +2185,19 @@ class _HTTPBridgeStreamingMixin:
                     raise
                 continue
             break
-        _signal_propagated_capacity_startup_ready()
-        if request_state.capacity_startup_wait_event is not None:
-            request_state.capacity_startup_wait_event.clear()
-        if request_state.capacity_startup_ready_event is not None:
-            request_state.capacity_startup_ready_event.set()
-        if downstream_turn_state is not None:
-            await self._register_http_bridge_turn_state(session, downstream_turn_state)
-
+        # A successful submit hands settlement to detach or the terminal
+        # reader, including during turn-state registration.
+        if request_state.local_stream_reservation is not None:
+            request_state.local_stream_reservation.take()
         try:
+            _signal_propagated_capacity_startup_ready()
+            if request_state.capacity_startup_wait_event is not None:
+                request_state.capacity_startup_wait_event.clear()
+            if request_state.capacity_startup_ready_event is not None:
+                request_state.capacity_startup_ready_event.set()
+            if downstream_turn_state is not None:
+                await self._register_http_bridge_turn_state(session, downstream_turn_state)
+
             event_queue = request_state.event_queue
             assert event_queue is not None
             yielded_any = False
@@ -2350,7 +2349,16 @@ class _HTTPBridgeStreamingMixin:
                 yield event_block
                 yielded_any = True
         finally:
-            with anyio.CancelScope(shield=True):
+
+            async def detach() -> None:
                 await self._detach_http_bridge_request(session, request_state=request_state)
                 session.last_used_at = _service_time().monotonic()
                 await self._maybe_release_idle_http_bridge_session_lease(session)
+
+            if request_state.local_stream_reservation is not None:
+                cancellation = await _await_cleanup_deferring_cancellation(detach())
+                if cancellation is not None:
+                    raise cancellation
+            else:
+                with anyio.CancelScope(shield=True):
+                    await detach()

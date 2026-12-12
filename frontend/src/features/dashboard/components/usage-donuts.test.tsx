@@ -20,6 +20,7 @@ describe("UsageDonuts", () => {
     );
 
     expect(await screen.findByText("5-Hour Credits")).toBeInTheDocument();
+    expect(screen.getByTestId("usage-donuts")).toHaveClass("grid-cols-1", "min-w-0");
     expect(screen.getByText("Weekly Credits")).toBeInTheDocument();
     expect(screen.getByText("primary@example.com")).toBeInTheDocument();
     expect(screen.getByText("secondary@example.com")).toBeInTheDocument();

@@ -1,4 +1,10 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { RequestActivityHeatmap } from "@/features/dashboard/components/request-activity-heatmap";
+import { getBrowserReportsTimeZone } from "@/features/reports/date";
+import {
+  getTimeZoneDateKey,
+  msUntilNextTimeZoneDay,
+} from "@/features/dashboard/components/request-activity-heatmap-utils";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
@@ -21,7 +27,7 @@ import { StatsGrid } from "@/features/dashboard/components/stats-grid";
 import { UsageDonuts } from "@/features/dashboard/components/usage-donuts";
 import { WeeklyCreditsPaceCard } from "@/features/dashboard/components/weekly-credits-pace-card";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
-import { useDashboard, useDashboardProjections } from "@/features/dashboard/hooks/use-dashboard";
+import { useDashboard, useDashboardProjections, useDashboardRequestActivity } from "@/features/dashboard/hooks/use-dashboard";
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
 import { buildDashboardView } from "@/features/dashboard/utils";
 import {
@@ -49,6 +55,7 @@ export function DashboardPage() {
   const showAccountBurnrate = useDashboardPreferencesStore((s) => s.accountBurnrateEnabled);
   const accountViewMode = useDashboardPreferencesStore((s) => s.accountViewMode);
   const accountListSort = useDashboardPreferencesStore((s) => s.accountListSort);
+  const dashboardDisplayMode = useDashboardPreferencesStore((s) => s.dashboardDisplayMode);
   const setAccountViewMode = useDashboardPreferencesStore((s) => s.setAccountViewMode);
   const setAccountListSort = useDashboardPreferencesStore((s) => s.setAccountListSort);
   const canWrite = useAuthStore((state) => state.canWrite);
@@ -61,13 +68,41 @@ export function DashboardPage() {
     useState<RetainedDashboardLoadErrors>({});
   const [overviewRetryTimeframes, setOverviewRetryTimeframes] =
     useState<OverviewRetryTimeframes>({});
+  const requestActivityTimeZone = getBrowserReportsTimeZone() ?? "UTC";
+  const requestActivityQuery = useDashboardRequestActivity(
+    dashboardDisplayMode === "requestHeatmap",
+    requestActivityTimeZone,
+  );
+  const [, triggerRequestActivityDayRollover] = useReducer((tick: number) => tick + 1, 0);
+  const requestActivityDate = getTimeZoneDateKey(new Date(), requestActivityTimeZone);
+
+  useEffect(() => {
+    if (dashboardDisplayMode !== "requestHeatmap") {
+      return;
+    }
+    let timeoutId: number | undefined;
+    const scheduleNextDayCheck = () => {
+      const delayMs = msUntilNextTimeZoneDay(new Date(), requestActivityTimeZone);
+      timeoutId = window.setTimeout(() => {
+        triggerRequestActivityDayRollover();
+        scheduleNextDayCheck();
+      }, delayMs);
+    };
+    scheduleNextDayCheck();
+    return () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [dashboardDisplayMode, requestActivityTimeZone]);
+
   const projectionsQuery = useDashboardProjections(Boolean(dashboardQuery.data));
   const { filters, logsQuery, optionsQuery, updateFilters } = useRequestLogs();
   const { resumeMutation, limitWarmupMutation } = useAccountMutations();
   type ResetCreditDialogTarget = { accountId: string; availableResetCredits: number };
   const resetCreditDialog = useDialogState<ResetCreditDialogTarget>();
 
-  const isRefreshing = dashboardQuery.isFetching || projectionsQuery.isFetching || logsQuery.isFetching;
+  const isRefreshing = dashboardQuery.isFetching || projectionsQuery.isFetching || requestActivityQuery.isFetching || logsQuery.isFetching;
 
   const handleRefresh = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
@@ -301,8 +336,8 @@ export function DashboardPage() {
         <>
           <StatsGrid stats={view.stats} />
 
-          {view.weeklyCreditPace ? (
-            <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
+          {view.weeklyCreditPace || dashboardDisplayMode === "requestHeatmap" ? (
+            <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
               <UsageDonuts
                 primaryItems={view.primaryUsageItems}
                 secondaryItems={view.secondaryUsageItems}
@@ -313,7 +348,17 @@ export function DashboardPage() {
                 safeLinePrimary={view.safeLinePrimary}
                 safeLineSecondary={view.safeLineSecondary}
               />
-              <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
+              {dashboardDisplayMode === "requestHeatmap" ? (
+                <RequestActivityHeatmap
+                  days={requestActivityQuery.data?.days}
+                  timeZone={requestActivityTimeZone}
+                  currentDate={requestActivityDate}
+                  error={requestActivityQuery.error}
+                  isLoading={requestActivityQuery.isPending || requestActivityQuery.isFetching}
+                />
+              ) : (
+                <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
+              )}
             </div>
           ) : (
             <UsageDonuts

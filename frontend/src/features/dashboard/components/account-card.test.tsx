@@ -40,9 +40,13 @@ describe("AccountCard", () => {
     expect(screen.getByText("Weekly")).toBeInTheDocument();
   });
 
-  it("shows Monthly only for monthly-only free accounts", () => {
+  it.each([
+    ["free", "Free"],
+    ["promax", "Pro Max"],
+    ["self_serve_business_prolite", "Business Pro Lite"],
+  ])("shows only the observed monthly quota for %s", (planType, label) => {
     const account = createAccountSummary({
-      planType: "free",
+      planType,
       usage: {
         primaryRemainingPercent: null,
         secondaryRemainingPercent: null,
@@ -58,6 +62,7 @@ describe("AccountCard", () => {
 
     render(<AccountCard account={account} />);
 
+    expect(screen.getByText(label)).toBeInTheDocument();
     expect(screen.getByText("Monthly")).toBeInTheDocument();
     expect(screen.queryByText("5h")).not.toBeInTheDocument();
     expect(screen.queryByText("Weekly")).not.toBeInTheDocument();

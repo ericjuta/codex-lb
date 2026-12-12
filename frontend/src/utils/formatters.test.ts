@@ -23,6 +23,7 @@ import {
   formatRate,
   formatResetRelative,
   formatSingleUnitRemaining,
+  formatSlug,
   formatRefreshTokenLabel,
   formatRelative,
   formatTimeLong,
@@ -43,6 +44,12 @@ describe("formatters", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("labels the distinct upstream plans without changing other slugs", () => {
+    expect(formatSlug("promax")).toBe("Pro Max");
+    expect(formatSlug("self_serve_business_prolite")).toBe("Business Pro Lite");
+    expect(formatSlug("future_plan")).toBe("Future plan");
   });
 
   it("parses numbers safely", () => {

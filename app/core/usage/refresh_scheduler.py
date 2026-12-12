@@ -16,7 +16,7 @@ from app.core.metrics.prometheus import (
     account_usage_percent,
     account_usage_reset_seconds,
 )
-from app.core.usage import capacity_for_plan
+from app.core.usage import select_long_window_entry
 from app.db.models import Account, AccountLimitWarmup, AccountStatus, UsageHistory
 from app.db.session import detach_session_objects, get_background_session
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
@@ -342,8 +342,9 @@ async def reconcile_recoverable_account_statuses(
         state = background_recovery_state_from_account(
             account=account,
             primary_entry=latest_primary.get(account.id),
-            secondary_entry=_select_long_window_entry(
+            secondary_entry=select_long_window_entry(
                 account=account,
+                primary_entry=latest_primary.get(account.id),
                 monthly_entry=latest_monthly.get(account.id),
                 secondary_entry=latest_secondary.get(account.id),
             ),
@@ -379,14 +380,3 @@ async def reconcile_recoverable_account_statuses(
         account.blocked_at = blocked_at
         recovered += 1
     return recovered
-
-
-def _select_long_window_entry(
-    *,
-    account: Account,
-    monthly_entry: UsageHistory | None,
-    secondary_entry: UsageHistory | None,
-) -> UsageHistory | None:
-    if monthly_entry is not None and capacity_for_plan(account.plan_type, "monthly") is not None:
-        return monthly_entry
-    return secondary_entry

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, Query
 
 from app.core.auth.dependencies import set_dashboard_error_format, validate_dashboard_session
@@ -9,6 +11,7 @@ from app.modules.dashboard.schemas import (
     DashboardOverviewResponse,
     DashboardOverviewTimeframeKey,
     DashboardProjectionsResponse,
+    DashboardRequestActivityResponse,
 )
 
 router = APIRouter(
@@ -67,3 +70,14 @@ async def list_models() -> dict:
         if is_public_model(model, None)
     ]
     return {"models": models}
+
+
+@router.get(
+    "/dashboard/request-activity",
+    response_model=DashboardRequestActivityResponse,
+)
+async def get_request_activity(
+    timezone_name: Annotated[str | None, Query(alias="timezone")] = None,
+    context: DashboardContext = Depends(get_dashboard_context),
+) -> DashboardRequestActivityResponse:
+    return await context.service.get_request_activity(timezone_name)

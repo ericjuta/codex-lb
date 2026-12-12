@@ -17,13 +17,13 @@ import {
   useAccountUsageResetCredits,
 } from "@/features/accounts/hooks/use-accounts";
 import {
+  ACCOUNT_SORT_OPTIONS,
   DEFAULT_ACCOUNT_SORT_MODE,
-  sortAccountsForDisplay,
   type AccountSortMode,
 } from "@/features/accounts/sorting";
 import { useOauth } from "@/features/accounts/hooks/use-oauth";
 import { useUpstreamProxyAdmin } from "@/features/settings/hooks/use-settings";
-import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
+import { useAccountList } from "@/features/accounts/hooks/use-account-list";
 import type { AccountAuthExportResponse } from "@/features/accounts/schemas";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
 import { getErrorMessageOrNull } from "@/utils/errors";
@@ -34,9 +34,28 @@ const OauthDialog = lazy(() =>
   })),
 );
 
+const ACCOUNT_SORT_STORAGE_KEY = "codex-lb-account-sort";
+
+function readAccountSortMode(): AccountSortMode {
+  try {
+    const savedMode = localStorage.getItem(ACCOUNT_SORT_STORAGE_KEY);
+    return ACCOUNT_SORT_OPTIONS.find((option) => option.value === savedMode)?.value ?? DEFAULT_ACCOUNT_SORT_MODE;
+  } catch {
+    return DEFAULT_ACCOUNT_SORT_MODE;
+  }
+}
+
 export function AccountsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const [accountSortMode, setAccountSortMode] = useState<AccountSortMode>(DEFAULT_ACCOUNT_SORT_MODE);
+  const [accountSortMode, setAccountSortMode] = useState<AccountSortMode>(readAccountSortMode);
+  const changeAccountSortMode = (mode: AccountSortMode) => {
+    setAccountSortMode(mode);
+    try {
+      localStorage.setItem(ACCOUNT_SORT_STORAGE_KEY, mode);
+    } catch {
+      // Sorting still works when browser storage is unavailable.
+    }
+  };
   const {
     accountsQuery,
     importMutation,
@@ -68,11 +87,7 @@ export function AccountsPage() {
     () => accountsQuery.data ?? [],
     [accountsQuery.data],
   );
-  const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
-  const sortedAccounts = useMemo(
-    () => sortAccountsForDisplay(accounts, quotaDisplay, accountSortMode),
-    [accounts, quotaDisplay, accountSortMode],
-  );
+  const list = useAccountList(accounts, accountSortMode);
   const selectedAccountId = searchParams.get("selected");
 
   const handleSelectAccount = useCallback(
@@ -84,28 +99,8 @@ export function AccountsPage() {
     [searchParams, setSearchParams],
   );
 
-  const resolvedSelectedAccountId = useMemo(() => {
-    if (accounts.length === 0) {
-      return null;
-    }
-    if (
-      selectedAccountId &&
-      accounts.some((account) => account.accountId === selectedAccountId)
-    ) {
-      return selectedAccountId;
-    }
-    return sortedAccounts[0]?.accountId ?? null;
-  }, [accounts, selectedAccountId, sortedAccounts]);
-
-  const selectedAccount = useMemo(
-    () =>
-      resolvedSelectedAccountId
-        ? (accounts.find(
-            (account) => account.accountId === resolvedSelectedAccountId,
-          ) ?? null)
-        : null,
-    [accounts, resolvedSelectedAccountId],
-  );
+  const selectedAccount = list.filtered.find((account) => account.accountId === selectedAccountId)
+    ?? list.filtered[0] ?? null;
   const resetCreditsQuery = useAccountUsageResetCredits(selectedAccount?.accountId ?? null);
 
   const mutationBusy =
@@ -162,11 +157,10 @@ export function AccountsPage() {
             className="min-w-0 rounded-xl border bg-card p-3 sm:p-4"
           >
             <AccountList
-              accounts={accounts}
-              selectedAccountId={resolvedSelectedAccountId}
+              list={list}
+              selectedAccountId={selectedAccount?.accountId ?? null}
               onSelect={handleSelectAccount}
-              sortMode={accountSortMode}
-              onSortModeChange={setAccountSortMode}
+              onSortModeChange={changeAccountSortMode}
               onOpenImport={() => importDialog.show()}
               onOpenOauth={() => oauthDialog.show()}
               readOnly={!canWrite}

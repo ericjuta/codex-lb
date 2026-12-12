@@ -56,6 +56,7 @@ from app.modules.proxy.helpers import (
     keeps_account_in_the_walk,
 )
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
+from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.work_admission import AdmissionLease, WorkAdmissionController
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -1517,7 +1518,7 @@ class _CompactMixin:
             raise
         finally:
             usage = response.usage if response else None
-            reasoning_effort = payload.reasoning.effort if payload.reasoning else None
+            reasoning_effort = client_reasoning_effort_for_log(payload)
             await proxy._write_request_log(
                 account_id=account_id_value,
                 api_key=api_key,

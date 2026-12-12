@@ -10,9 +10,11 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, cast
+from uuid import uuid4
 
 import anyio
 
+from app.core.balancer.logic import upstream_reset_deadline
 from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import CodexControlRequestPrivacyPolicy, ProxyResponseError
 from app.core.clients.proxy_websocket import UpstreamWebSocket
@@ -29,6 +31,7 @@ from app.modules.api_keys.service import (
     ApiKeyUsageReservationData,
 )
 from app.modules.proxy.affinity import _AffinityPolicy
+from app.modules.proxy.helpers import classify_upstream_failure
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
 from app.modules.proxy.tool_call_dedupe import ToolCallDedupeKey
 from app.modules.proxy.work_admission import AdmissionLease
@@ -532,6 +535,45 @@ class _RequestLogFailureMetadata:
     bridge_stage: str | None = None
 
 
+@dataclass(frozen=True)
+class _DeferredKeyedStreamHealthPenalty:
+    account: Account
+    error: UpstreamError
+    code: str
+    model: str | None
+    observed_at: float
+
+    def error_at_settlement(self, now: float) -> UpstreamError | None:
+        """Keep a quota deadline relative to the original rejection."""
+        if "resets_at" not in self.error and "resets_in_seconds" not in self.error:
+            return self.error
+        failure = classify_upstream_failure(
+            error_code=self.code, error=self.error, http_status=None, phase="first_event"
+        )
+        if failure["failure_class"] not in {"rate_limit", "quota"}:
+            return self.error
+        deadline = upstream_reset_deadline(self.error, now=self.observed_at)
+        if deadline is not None and deadline <= now:
+            return None
+        error = self.error.copy()
+        error.pop("resets_in_seconds", None)
+        error.pop("resets_at", None)
+        if deadline is not None:
+            error["resets_at"] = deadline
+        return error
+
+
+@dataclass(slots=True)
+class _LocalStreamReservation:
+    """Only the acquiring Responses stream may release an unassigned reservation."""
+
+    reservation: ApiKeyUsageReservationData | None
+
+    def take(self) -> ApiKeyUsageReservationData | None:
+        reservation, self.reservation = self.reservation, None
+        return reservation
+
+
 @dataclass
 class _WebSocketRequestState:
     request_id: str
@@ -556,6 +598,7 @@ class _WebSocketRequestState:
     # recovery paths re-prepare request states with a fresh started_at, so
     # budget clamps must use this instead of recomputing from started_at.
     bridge_request_deadline: float | None = None
+    local_stream_reservation: _LocalStreamReservation | None = None
     prewarm_status: str | None = None
     prewarm_latency_ms: int | None = None
     prewarm_canary_bucket: str | None = None
@@ -642,6 +685,8 @@ class _WebSocketRequestState:
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
     input_item_count: int = 0
     input_full_fingerprint: str | None = None
+    input_covers_anchor_context: bool = False
+    deferred_keyed_stream_health: list[_DeferredKeyedStreamHealthPenalty] = field(default_factory=list)
     api_key_reservation_last_touch_at: float = field(default_factory=time.monotonic)
     api_key_reservation_heartbeat_stop: asyncio.Event | None = None
     api_key_reservation_heartbeat_task: asyncio.Task[None] | None = None
@@ -810,6 +855,8 @@ _WEBSOCKET_FOLDED_RESPONSE_ALIAS_LIMIT = 8
 
 @dataclass(slots=True)
 class _WebSocketContinuityState:
+    last_completed_connection_id: str | None = None
+    last_completed_input_covers_context: bool = False
     last_completed_input_count: int = 0
     last_completed_response_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
@@ -843,6 +890,7 @@ class _WebSocketContinuityState:
 
     def to_persistable_dict(self) -> dict[str, JsonValue]:
         return {
+            "last_completed_input_covers_context": self.last_completed_input_covers_context,
             "last_completed_input_count": self.last_completed_input_count,
             "last_completed_response_id": self.last_completed_response_id,
             "last_completed_input_prefix_fingerprint": self.last_completed_input_prefix_fingerprint,
@@ -856,6 +904,10 @@ class _WebSocketContinuityState:
         Returns ``False`` (leaving the state untouched) when any field fails
         validation so a corrupt row degrades to the empty in-memory state.
         """
+        # Legacy snapshots retain anchor recovery, but cannot prove full history.
+        covers_context = payload.get("last_completed_input_covers_context", False)
+        if not isinstance(covers_context, bool):
+            return False
         input_count = payload.get("last_completed_input_count")
         response_id = payload.get("last_completed_response_id")
         fingerprint = payload.get("last_completed_input_prefix_fingerprint")
@@ -873,6 +925,7 @@ class _WebSocketContinuityState:
             isinstance(visible_id, str) and isinstance(upstream_id, str) for visible_id, upstream_id in aliases.items()
         ):
             return False
+        self.last_completed_input_covers_context = covers_context
         self.last_completed_input_count = input_count
         self.last_completed_response_id = response_id
         self.last_completed_input_prefix_fingerprint = fingerprint
@@ -900,8 +953,15 @@ class _WebSocketDownstreamSendFailure:
     status: str
 
 
+_UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE = (
+    "Upstream websocket closed with code 1009 (message too big): a message exceeded a size limit."
+)
+
+
 @dataclass(slots=True)
 class _WebSocketUpstreamControl:
+    connection_id: str = field(default_factory=lambda: uuid4().hex)
+    completed_response_delivered: bool = False
     reconnect_requested: bool = False
     retire_after_drain: bool = False
     suppress_downstream_event: bool = False

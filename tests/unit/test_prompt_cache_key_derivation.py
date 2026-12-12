@@ -334,3 +334,13 @@ class TestDerivePromptCacheKey:
         key_a = _derive_prompt_cache_key(payload_a, api_key)
         key_b = _derive_prompt_cache_key(payload_b, api_key)
         assert key_a == key_b
+
+
+def test_json_mode_keeps_prompt_cache_key_when_followup_mentions_json() -> None:
+    items = [{"role": "system", "content": "Return JSON."}, {"role": "user", "content": "List the days."}]
+    body = {"model": "gpt-5.4", "input": items, "text": {"format": {"type": "json_object"}}}
+    key = _make_api_key()
+    initial = _derive_prompt_cache_key(ResponsesRequest.model_validate(body), key)
+    assert initial is not None
+    items.extend([{"role": "assistant", "content": "{}"}, {"role": "user", "content": "Add dates to that json."}])
+    assert _derive_prompt_cache_key(ResponsesRequest.model_validate(body), key) == initial

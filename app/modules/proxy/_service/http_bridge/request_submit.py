@@ -181,6 +181,7 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     _parse_openai_error,
 )
+from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.tool_call_dedupe import (
     dedupe_replayed_side_effect_input_items,
 )
@@ -369,7 +370,7 @@ class _HTTPBridgeRequestSubmitMixin:
             archive_request_id=request_log_id or resolved_request_id,
             model=payload.model,
             service_tier=forwarded_service_tier,
-            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+            reasoning_effort=client_reasoning_effort_for_log(payload),
             api_key_reservation=api_key_reservation,
             started_at=_service_time().monotonic(),
             requested_service_tier=forwarded_service_tier,
@@ -714,6 +715,23 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             await _await_task_deferring_cancellation(cleanup_task)
             raise
+
+        async def cleanup_submit() -> None:
+            cleanup = self._cleanup_http_bridge_submit_interruption(
+                session,
+                request_state=request_state,
+                gate_acquired=gate_acquired,
+                request_enqueued=request_enqueued,
+                counted_in_queue=True,
+                admission_waiter_registered=admission_waiter_registered,
+            )
+            if request_state.local_stream_reservation is None:
+                await cleanup
+            else:
+                _, cancellation = await _await_task_deferring_cancellation(asyncio.create_task(cleanup))
+                if cancellation is not None:
+                    raise cancellation
+
         try:
             text_data = await self._inline_http_bridge_image_urls(text_data, request_state)
             text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
@@ -794,25 +812,8 @@ class _HTTPBridgeRequestSubmitMixin:
                     session.closed = True
                     raise
                 session.last_used_at = _service_time().monotonic()
-        except ProxyResponseError:
-            await self._cleanup_http_bridge_submit_interruption(
-                session,
-                request_state=request_state,
-                gate_acquired=gate_acquired,
-                request_enqueued=request_enqueued,
-                counted_in_queue=True,
-                admission_waiter_registered=admission_waiter_registered,
-            )
-            raise
-        except asyncio.CancelledError:
-            await self._cleanup_http_bridge_submit_interruption(
-                session,
-                request_state=request_state,
-                gate_acquired=gate_acquired,
-                request_enqueued=request_enqueued,
-                counted_in_queue=True,
-                admission_waiter_registered=admission_waiter_registered,
-            )
+        except (ProxyResponseError, asyncio.CancelledError):
+            await cleanup_submit()
             raise
         except Exception as exc:
             _log_http_bridge_event(
@@ -829,18 +830,13 @@ class _HTTPBridgeRequestSubmitMixin:
             # only failures proven to precede dispatch may be replayed.
             error_code = exc.error_code if isinstance(exc, UpstreamWebSocketTransportError) else "stream_incomplete"
             account_neutral = error_code == "proxy_network_unavailable"
-            await self._cleanup_http_bridge_submit_interruption(
-                session,
-                request_state=request_state,
-                gate_acquired=gate_acquired,
-                request_enqueued=request_enqueued,
-                counted_in_queue=True,
-                admission_waiter_registered=admission_waiter_registered,
-            )
+            await cleanup_submit()
+            local_owner = request_state.local_stream_reservation
+            terminal_claimed = local_owner is not None and local_owner.reservation is None
             await self._fail_pending_websocket_requests(
                 account=session.account,
                 account_id_value=session.account.id,
-                pending_requests=deque([request_state]),
+                pending_requests=deque() if terminal_claimed else deque([request_state]),
                 pending_lock=anyio.Lock(),
                 error_code=error_code,
                 error_message=str(exc) or "Upstream websocket closed before response.completed",
@@ -1105,6 +1101,10 @@ class _HTTPBridgeRequestSubmitMixin:
         async with session.pending_lock:
             if request_enqueued and request_state in session.pending_requests:
                 session.pending_requests.remove(request_state)
+            elif request_enqueued and request_state.local_stream_reservation is not None:
+                # The reader popped the request while send was suspended.
+                # Its terminal settlement can still be running.
+                request_state.local_stream_reservation.take()
             if counted_in_queue:
                 session.queued_request_count = max(0, session.queued_request_count - 1)
             if admission_waiter_registered:
@@ -1454,6 +1454,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 session.last_upstream_close_code,
                 response_events_seen=request_state.response_event_count,
             )
+            if close_classification == "payload_too_large":
+                return False
             if close_classification == "rejected":
                 request_state.error_code_override = "upstream_rejected_input"
                 request_state.error_http_status_override = 502

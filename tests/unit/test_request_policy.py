@@ -7,9 +7,14 @@ import pytest
 
 from app.core.exceptions import ProxyModelNotAllowed
 from app.core.openai.model_registry import ModelRegistry
-from app.core.openai.requests import ResponsesRequest
+from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
 from app.modules.api_keys.service import ApiKeyData
-from app.modules.proxy.request_policy import apply_api_key_enforcement, validate_model_access
+from app.modules.proxy.request_policy import (
+    apply_api_key_enforcement,
+    client_reasoning_effort_for_log,
+    retain_configuration_update_effort,
+    validate_model_access,
+)
 
 
 @pytest.mark.parametrize(
@@ -246,3 +251,43 @@ def test_model_access_rejects_alias_when_canonical_model_not_allowed() -> None:
 
     with pytest.raises(ProxyModelNotAllowed):
         validate_model_access(api_key, "gpt-5.5-extra")
+
+
+@pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
+@pytest.mark.parametrize(
+    ("effort", "logged"), [(" High ", "high"), ("minimal", "low"), ("xhigh", "xhigh"), ("ultra", "max")]
+)
+def test_configuration_update_log_survives_forward_and_trim(request_type, effort: str, logged: str) -> None:
+    items = [
+        {"type": "configuration_update", "reasoning": {"effort": "medium"}},
+        {"type": "configuration_update", "reasoning": {"effort": effort}},
+        {"type": "configuration_update", "reasoning": {"effort": " "}},
+        {"type": "configuration_update", "reasoning": None},
+        {"type": "other", "reasoning": {"effort": "none"}},
+    ]
+    payload = request_type.model_validate({"model": "gpt-5-low", "instructions": "", "input": items})
+    apply_api_key_enforcement(payload, None)
+    assert client_reasoning_effort_for_log(payload) == logged
+    wire = payload.to_payload()
+    assert wire["input"] == items
+    assert wire["reasoning"] == {"effort": "low"}
+    assert "_codex_lb_configuration_update_effort" not in wire
+    owner = request_type.model_validate(wire)
+    retain_configuration_update_effort(owner)
+    trimmed = owner.model_copy(update={"input": items[-1:]})
+    assert client_reasoning_effort_for_log(trimmed) == logged
+
+
+def test_matching_configuration_update_keeps_enforced_wire_effort() -> None:
+    key = cast(
+        ApiKeyData,
+        SimpleNamespace(id="key", enforced_model=None, enforced_reasoning_effort="high", enforced_service_tier=None),
+    )
+    items = [{"type": "configuration_update", "reasoning": {"effort": "high"}}]
+    payload = ResponsesRequest.model_validate(
+        {"model": "gpt-5", "instructions": "", "input": items, "reasoning": {"effort": "low"}}
+    )
+    apply_api_key_enforcement(payload, key)
+    assert payload.to_payload()["reasoning"] == {"effort": "high"}
+    assert payload.to_payload()["input"] == items
+    assert client_reasoning_effort_for_log(payload) == "high"

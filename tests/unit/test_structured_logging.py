@@ -980,7 +980,7 @@ async def test_lifespan_metrics_sidecar_preserves_process_log_redactors(monkeypa
     handler.setFormatter(text_formatter)
     logger.addHandler(handler)
     previous_level = logger.level
-    logger.setLevel(logging.WARNING)
+    logger.setLevel(logging.INFO)
     warning_logger = logging.getLogger("py.warnings")
     captured_warnings: list[str] = []
 
@@ -996,7 +996,8 @@ async def test_lifespan_metrics_sidecar_preserves_process_log_redactors(monkeypa
     logging.captureWarnings(False)
     try:
         async with main.lifespan(main.app):
-            assert captured.get("log_config") is None
+            assert captured["log_config"] is None
+            assert logger.level == logging.INFO
             logger.warning("after sidecar %s", secret)
             warnings.warn("lifespan worker warning probe", UserWarning)
         after = stream.getvalue()

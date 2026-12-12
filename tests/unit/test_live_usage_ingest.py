@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -312,3 +313,107 @@ async def test_stream_responses_tap_publishes_rate_limit_events(monkeypatch: pyt
     # prefers it so multi-seat workspaces are not dropped as ambiguous.
     _, account_id_internal, chatgpt_internal = captured[1]
     assert (account_id_internal, chatgpt_internal) == ("acc-internal", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_stop", [False, True])
+@pytest.mark.parametrize("invalidation", ["throttled", "due"])
+async def test_live_ingest_stop_during_session_close_does_not_wait_for_more_work(
+    monkeypatch: pytest.MonkeyPatch, cancel_stop: bool, invalidation: str
+) -> None:
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.db.session import close_session
+
+    closing = asyncio.Event()
+    resume = asyncio.Event()
+    unblock = asyncio.Event()
+    invalidations: list[int] = []
+    session = AsyncMock(spec=AsyncSession)
+    session.in_transaction.return_value = False
+
+    async def slow_close() -> None:
+        closing.set()
+        await resume.wait()
+
+    session.close.side_effect = slow_close
+
+    @asynccontextmanager
+    async def background_session():
+        try:
+            yield session
+        finally:
+            await close_session(session)
+
+    class _BlockedHeadersCache:
+        async def invalidate(self) -> None:
+            invalidations.append(1)
+            await unblock.wait()
+
+    writes = AsyncMock()
+    monkeypatch.setattr(live_ingest, "get_background_session", background_session)
+    monkeypatch.setattr(live_ingest, "UsageRepository", lambda _session: SimpleNamespace(add_entry=writes))
+    monkeypatch.setattr(live_ingest, "get_rate_limit_headers_cache", lambda: _BlockedHeadersCache())
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=0)
+    ingestor._last_cache_invalidation = time.monotonic() if invalidation == "throttled" else 0.0
+    ingestor.start()
+    ingestor.publish(_snapshot(), account_id="acc-shutdown")
+    await asyncio.wait_for(closing.wait(), 2)
+    stopping = asyncio.create_task(ingestor.stop())
+    await asyncio.sleep(0)
+    if cancel_stop:
+        stopping.cancel()
+    resume.set()
+    try:
+        # Not wait_for: cancelling stop() would hide a hang behind its deferred join.
+        done, _ = await asyncio.wait({stopping}, timeout=2)
+        assert done, "stop() waited for work started after the stop request"
+        assert stopping.cancelled() if cancel_stop else stopping.exception() is None
+    finally:
+        unblock.set()
+        await asyncio.wait({stopping}, timeout=2)
+    session.close.assert_awaited_once()
+    assert writes.await_count >= 1
+    assert invalidations == []
+    assert ingestor._trailing_invalidation is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failed", "cancel_during"),
+    [("consumer", "consumer"), ("consumer", "trailing"), ("trailing", "consumer")],
+)
+async def test_live_ingest_cancelled_stop_stays_cancelled_and_logs_a_failed_task(
+    caplog: pytest.LogCaptureFixture, failed: str, cancel_during: str
+) -> None:
+    unwinding = {"consumer": asyncio.Event(), "trailing": asyncio.Event()}
+    release = asyncio.Event()
+
+    async def child(name: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            unwinding[name].set()
+            if name == cancel_during:
+                await release.wait()
+            if name == failed:
+                raise RuntimeError(f"{name} failed while stopping")
+            raise
+
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=0)
+    ingestor._consumer = asyncio.create_task(child("consumer"))
+    ingestor._trailing_invalidation = asyncio.create_task(child("trailing"))
+    await asyncio.sleep(0)
+    with caplog.at_level("WARNING", logger=live_ingest.logger.name):
+        stopping = asyncio.create_task(ingestor.stop())
+        await asyncio.wait_for(unwinding[cancel_during].wait(), 1)
+        stopping.cancel()
+        release.set()
+        done, _ = await asyncio.wait({stopping}, timeout=2)
+    assert done
+    assert stopping.cancelled()
+    assert f"{failed} failed while stopping" in caplog.text
+    assert (ingestor._consumer, ingestor._trailing_invalidation) == (None, None)

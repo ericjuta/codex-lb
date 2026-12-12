@@ -437,3 +437,40 @@ async def test_verify_rejects_one_of_concurrent_replays(async_client, monkeypatc
         async_client.post("/api/dashboard-auth/totp/verify", json={"code": verify_code}),
     )
     assert sorted([first.status_code, second.status_code]) == [200, 400]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["１２３４５６", "١٢٣٤٥٦", "123４５６"])
+async def test_totp_non_ascii_digits_return_invalid_code(async_client, monkeypatch, code: str):
+    import app.core.auth.totp as totp_module
+    import app.modules.dashboard_auth.service as dashboard_auth_service_module
+
+    epoch = 1_700_000_000
+    monkeypatch.setattr(totp_module, "time", lambda: epoch)
+    monkeypatch.setattr(dashboard_auth_service_module, "time", lambda: epoch)
+    password = await async_client.post("/api/dashboard-auth/password/setup", json={"password": "password123"})
+    assert password.status_code == 200
+    start = await async_client.post("/api/dashboard-auth/totp/setup/start", json={})
+    assert start.status_code == 200
+    secret = start.json()["secret"]
+
+    invalid_setup = await async_client.post(
+        "/api/dashboard-auth/totp/setup/confirm", json={"secret": secret, "code": code}
+    )
+    assert invalid_setup.status_code == 400
+    assert invalid_setup.json()["error"]["code"] == "invalid_totp_code"
+
+    confirmed = await async_client.post(
+        "/api/dashboard-auth/totp/setup/confirm", json={"secret": secret, "code": pyotp.TOTP(secret).at(epoch)}
+    )
+    assert confirmed.status_code == 200
+    epoch += 30
+
+    invalid_verify = await async_client.post("/api/dashboard-auth/totp/verify", json={"code": code})
+    assert invalid_verify.status_code == 400
+    assert invalid_verify.json()["error"]["code"] == "invalid_totp_code"
+
+    valid_verify = await async_client.post(
+        "/api/dashboard-auth/totp/verify", json={"code": pyotp.TOTP(secret).at(epoch)}
+    )
+    assert valid_verify.status_code == 200

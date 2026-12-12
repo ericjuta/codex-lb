@@ -1,0 +1,3 @@
+# Context evidence across WebSocket retries
+
+An assistant message and a user follow-up may be internally consistent yet still omit earlier instructions or tool results. Dropping an unknown `previous_response_id` would silently change that conversation. Keep the continuity anchor and alias data, but distinguish a verified complete prefix from a delta. Persist the coverage bit with its fingerprint. A restored legacy entry supplies no such proof, so a missing anchor fails closed rather than replaying just those two messages. Complete matching input still follows existing file and owner constraints.

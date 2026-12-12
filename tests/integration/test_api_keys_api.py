@@ -3031,3 +3031,62 @@ async def test_stream_without_api_key_auth_skips_settlement(async_client, monkey
         assert response.status_code == 200
         lines = [line async for line in response.aiter_lines() if line]
         assert len(lines) >= 1  # stream completed without error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_configuration_update_conflicting_with_enforced_effort(
+    async_client, monkeypatch, later_effort
+):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "enforced-conflict-update-effort", "enforcedReasoningEffort": "low"},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_enforced_conflict", "enforced-conflict@example.com")
+
+    async def unexpected_reservation(*args, **kwargs):
+        pytest.fail("conflicting updates must fail before quota reservation")
+
+    monkeypatch.setattr(proxy_api, "_enforce_request_limits", unexpected_reservation)
+    upstream_calls: list[object] = []
+
+    async def fake_stream(*args, **kwargs):
+        upstream_calls.append(args)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
+            ],
+            "stream": False,
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "reasoning_effort_not_allowed"
+    assert response.json()["error"]["param"] == "reasoning.effort"
+    assert upstream_calls == []

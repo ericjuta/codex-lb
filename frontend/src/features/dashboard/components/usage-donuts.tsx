@@ -56,8 +56,8 @@ export function UsageDonuts({
 	);
 
 	return (
-		<Suspense fallback={<div className="grid gap-4 lg:grid-cols-2" />}>
-			<div className="grid gap-4 lg:grid-cols-2">
+		<Suspense fallback={<div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2" />}>
+			<div data-testid="usage-donuts" className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-2">
 			<DonutChart
 				title="5-Hour Credits"
 				items={primaryChartItems}

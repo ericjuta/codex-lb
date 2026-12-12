@@ -73,6 +73,23 @@ function account(overrides: Partial<AccountSummary>): AccountSummary {
   };
 }
 
+function mockAccountsQuery(data: AccountSummary[]) {
+  mockedUseAccounts.mockReturnValue({
+    accountsQuery: { data, error: null, refetch: vi.fn() },
+    importMutation: idleMutation(),
+    pauseMutation: idleMutation(),
+    resumeMutation: idleMutation(),
+    probeMutation: idleMutation(),
+    usageResetMutation: idleMutation(),
+    deleteMutation: idleMutation(),
+    exportAuthMutation: idleMutation(),
+    setAliasMutation: idleMutation(),
+    limitWarmupMutation: idleMutation(),
+    routingPolicyMutation: idleMutation(),
+    updateMutation: idleMutation(),
+  } as unknown as ReturnType<typeof useAccounts>);
+}
+
 describe("AccountsPage", () => {
   beforeEach(() => {
     useAccountQuotaDisplayStore.setState({ quotaDisplay: "weekly" });
@@ -82,7 +99,88 @@ describe("AccountsPage", () => {
   });
 
   afterEach(() => {
+    localStorage.removeItem("codex-lb-account-sort");
     vi.restoreAllMocks();
+  });
+
+  it("combines the plan filter with status and search", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "plus-active", displayName: "Plus Active" }),
+      account({ accountId: "plus-paused", displayName: "Plus Paused", status: "paused" }),
+      account({ accountId: "free-active", displayName: "Free Active", planType: "free" }),
+    ]);
+    render(<MemoryRouter initialEntries={["/?selected=free-active"]}><AccountsPage /></MemoryRouter>);
+    expect(screen.getByRole("heading", { name: "Free Active" })).toBeInTheDocument();
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by plan" }));
+    await user.click(screen.getByRole("option", { name: "Plus" }));
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by status" }));
+    expect(screen.getByRole("option", { name: /reauth required/i })).toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "Active" }));
+
+    expect(screen.getByRole("heading", { name: "Plus Active" })).toBeInTheDocument();
+    expect(list.getByText("Plus Active")).toBeInTheDocument();
+    expect(list.queryByText("Plus Paused")).not.toBeInTheDocument();
+    expect(list.queryByText("Free Active")).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText("Search accounts..."), "free");
+    expect(list.getByText("No matching accounts")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Plus Active" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by plan" }));
+    await user.click(screen.getByRole("option", { name: "All plans" }));
+    expect(screen.getByRole("heading", { name: "Free Active" })).toBeInTheDocument();
+  });
+
+  it("clears a vanished plan instead of silently filtering again when it returns", async () => {
+    const user = userEvent.setup();
+    const plus = account({ accountId: "plus", displayName: "Plus Account" });
+    const pro = account({ accountId: "pro", displayName: "Pro Account", planType: "pro" });
+    const page = () => <MemoryRouter initialEntries={["/?selected=pro"]}><AccountsPage /></MemoryRouter>;
+    mockAccountsQuery([plus, pro]);
+    const { rerender } = render(page());
+    const filter = () => screen.getByRole("combobox", { name: "Filter accounts by plan" });
+    await user.click(filter());
+    await user.click(screen.getByRole("option", { name: "Plus" }));
+    expect(screen.getByRole("heading", { name: "Plus Account" })).toBeInTheDocument();
+
+    mockAccountsQuery([pro]);
+    rerender(page());
+    expect(filter()).toHaveTextContent("All plans");
+    expect(screen.getByRole("heading", { name: "Pro Account" })).toBeInTheDocument();
+
+    mockAccountsQuery([plus, pro]);
+    rerender(page());
+    expect(filter()).toHaveTextContent("All plans");
+    expect(screen.getByRole("heading", { name: "Pro Account" })).toBeInTheDocument();
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+    expect(list.getByText("Plus Account")).toBeInTheDocument();
+    expect(list.getByText("Pro Account")).toBeInTheDocument();
+  });
+
+  it("falls back to the fork default for an unsupported stored sort", () => {
+    localStorage.setItem("codex-lb-account-sort", "removed_sort");
+    mockAccountsQuery([account({})]);
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    expect(screen.getByRole("combobox", { name: "Sort accounts" })).toHaveTextContent("Most reset credits");
+  });
+
+  it("restores the selected sort when the page is remounted", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "alpha", displayName: "Alpha" }),
+      account({ accountId: "zulu", displayName: "Zulu" }),
+    ]);
+    const page = render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    await user.click(screen.getByRole("combobox", { name: "Sort accounts" }));
+    await user.click(screen.getByRole("option", { name: "Name (Z-A)" }));
+    page.unmount();
+
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+
+    expect(screen.getByRole("combobox", { name: "Sort accounts" })).toHaveTextContent("Name (Z-A)");
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+    expect(list.getAllByText(/^(Alpha|Zulu)$/).map((element) => element.textContent)).toEqual(["Zulu", "Alpha"]);
   });
 
   it("defaults the selected account to the first account after display sorting", () => {

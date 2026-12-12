@@ -630,3 +630,105 @@ No new migrations or settings. The urllib3 floor is the only dependency change.
 - Not done: full CI-style suite, commit, push, deploy, or live-upstream
   reproduction. Independent review lanes (proxy invariants, classification,
   frontend, async/small backend) produced one P2 finding, fixed above.
+
+## 2026-12-12 upstream review: Responses, accounts and dashboard
+
+Fork baseline `46ac3fdd7`; upstream `72630bbfe..96c2d1465` (81 commits).
+Board `omp/coordination` #648. This records selective local adaptations, not a
+merge, release, or claim that every upstream branch was audited.
+
+### Adapted behavior by OpenSpec change
+
+- `verify-websocket-anchor-replay` — `96c2d1465`: require full-context
+  evidence before anchorless retries, including cross-transport recovery.
+  Retain legacy anchors without assuming coverage.
+- `release-stream-lease-on-early-close` — `a65294a23`: close Responses
+  wrappers through startup, consumption and disconnect. Preserve owned cleanup
+  and account leases rather than replacing the fork's streaming stack.
+- `fix-fork-websocket-frame-lifecycle` — `db2cac6c4`, `97b61c4ce`, `c8ed450df`:
+  parse multiline frames as JSON, end oversize turns without account penalties,
+  and signal lost idle context to Codex without changing public idle behavior.
+- `port-proxy-wire-policy` — `6c242bd6c`, `b0ef34278`, `591502095`, `0f05e5a25`:
+  keep effective effort across trimming and reject conflicting updates; accept
+  encrypted output, preserve JSON instructions, and allow transparent PNG/WebP.
+- `preserve-retry-health-evidence` — `23fec6832`, `fdfafcdb9`, `460886421`:
+  retain reset evidence through retries and terminal errors; contain health
+  errors after settlement. Keep fork model-scoped backoff and owner selection.
+- `route-account-diagnostic-probes` — `79e83ad29`: resolve the selected local
+  account's route for Force Probe and planner warmups, without silent bypass.
+- `handle-oauth-transport-errors` — `1111bcbba`: translate transport failures
+  into sanitized errors in both direct and routed OAuth flows.
+- `harden-stream-liveness-and-control-plane` — `5c59226fb`, `a500c8387`,
+  `5f391d5e8`, `65fc5e3c9`, `fc6e6d243`, `a28e25b0d`: honor settled SSE reads,
+  bind identity and drain to the captured peer, reject non-ASCII TOTP digits,
+  preserve log levels and publish account counts before routing filters.
+- `preserve-observed-monthly-and-plan-entitlements` — `bdf5f9805`, `9649ec705`,
+  `2d06b49ef`: distinguish current monthly usage from stale siblings, recognize
+  Business Pro Lite without inferring personal Pro entitlement, and credit Pro
+  Max at Pro capacity.
+- `add-dashboard-request-heatmap` — `8004f988f`: opt-in 180-day local calendar
+  with hourly rollups and raw edges. Pruned fractional-hour edges may undercount.
+- `filter-accounts-by-plan` — `b1c478249`: combine filters, preserve the fork's
+  sorting options and remember the sort. Keep actions scoped to visible rows.
+
+### Deliberate exclusions
+
+Do not merge `a61c7736f` (foreign migration heads) or `c7f457d8a` (reverted
+Postgres 19 upgrade). Defer `0e2693ca0` cache-write accounting to a separate
+billing and migration design. Skip upstream GPT-6.2 pricing (already covered),
+Rust egress, model-source and telemetry architecture, and `60498041a` owner
+backoff. No database upgrade, billing migration, or production traffic is
+needed to exercise the local regressions.
+
+### Work beyond the upstream commits
+
+Independent review of the lease port found reservation gaps that already
+existed at `46ac3fdd7`: a leak when a request is cancelled before routing, and
+repeated release attempts that could beat a pending finalize. These are closed
+in `release-stream-lease-on-early-close` with one settlement owner per API-key
+reservation across direct, bridge, forwarded and `stream: false` requests. An
+origin gives up a forwarded reservation once request headers are sent; the
+receiver answers a pre-adoption rejection with the internal header
+`x-codex-bridge-reservation-declined: 1`, and releases an override that nothing
+adopted after it committed a 200. This handoff is new fork behavior, not an
+upstream port. It has no proof on a live multi-instance ring.
+
+The same review rounds changed two more things outside the ports: the live
+usage consumer no longer waits on an empty queue or on cache invalidation after
+its stop request is absorbed by session cleanup, and dashboard and usage totals
+follow the window that the account summary selects.
+
+### Local proof and limits
+
+- Affected-module run on the final tree, 62 test files, SQLite and fake
+  upstreams only: 3,586 passed, 3 existing skips. After the last edit, the 19
+  files that exercise the Responses, bridge and live-usage paths: 1,943 passed.
+  Frontend: 93 Vitest cases in 12 files, ESLint and `tsc -b` passed.
+- `ruff check .`, `ruff format --check` on the 107 changed Python files and
+  `ty check app` plus the changed tests passed. All 11 changes validate with
+  OpenSpec 1.15.0 `--strict` and have no open tasks. A scratch-copy archive of
+  the 11 changes validates 42 of 42 specs.
+- Browser smoke against a disposable SQLite backend, run before the plan-filter
+  reset fix (that fix is covered by Vitest only): 180 heatmap cells, day
+  counts correct for UTC, Asia/Kolkata and America/New_York, plan filter and
+  detail pane aligned, sort restored after reload, no horizontal overflow at
+  390, 768, 1280 and 1365 px.
+- Not done: the whole suite, CI, commit, push, deploy, live upstream traffic,
+  PostgreSQL, or a multi-instance bridge ring. The changes are unarchived.
+- Seen and left alone because they predate this work: a teardown timeout in
+  `ring_membership` registration under load (one of seven combined runs, passes
+  alone); live usage writes each window in its own commit, so a stop between
+  them stores one window; the compact trigger path repeats a release attempt;
+  the account count label overflows by 4 px at 320 px wide.
+
+### At archive
+
+Three capabilities are new and need a real Purpose after `openspec archive`:
+
+- `dashboard-request-activity`: Show operators request counts for the last 180
+  local calendar days without replacing the weekly credits view by default.
+- `oauth-callback-privacy`: Finish failed OAuth account-add flows with
+  actionable errors without exposing credentials or transport details in
+  callback pages and status responses.
+- `upstream-proxy-routing`: Apply the selected local account's outbound routing
+  policy to diagnostic probes and warmups without silently switching egress.

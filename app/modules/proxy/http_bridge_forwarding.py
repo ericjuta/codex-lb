@@ -6,6 +6,7 @@ import hmac
 import json
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import cast
 
@@ -49,6 +50,7 @@ HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
 HTTP_BRIDGE_ORIGIN_INSTANCE_HEADER = "x-codex-bridge-origin-instance"
 HTTP_BRIDGE_TARGET_INSTANCE_HEADER = "x-codex-bridge-target-instance"
 HTTP_BRIDGE_CODEX_AFFINITY_HEADER = "x-codex-bridge-codex-session-affinity"
+HTTP_BRIDGE_RESERVATION_DECLINED_HEADER = "x-codex-bridge-reservation-declined"
 HTTP_BRIDGE_RESERVATION_ID_HEADER = "x-codex-bridge-reservation-id"
 HTTP_BRIDGE_RESERVATION_KEY_ID_HEADER = "x-codex-bridge-reservation-key-id"
 HTTP_BRIDGE_RESERVATION_MODEL_HEADER = "x-codex-bridge-reservation-model"
@@ -167,6 +169,38 @@ def _validate_bridge_forward_context_headers(context: HTTPBridgeForwardContext) 
         _reject_illegal_bridge_header_value(name, value)
 
 
+@dataclass(slots=True)
+class _OwnerDispatch:
+    sent: bool = False
+
+    async def headers_sent(
+        self, session: aiohttp.ClientSession, context: object, params: aiohttp.TraceRequestHeadersSentParams
+    ) -> None:
+        self.sent = True
+
+
+@asynccontextmanager
+async def _owner_forward_session(
+    timeout: aiohttp.ClientTimeout, on_handoff: Callable[[], object] | None
+) -> AsyncIterator[tuple[aiohttp.ClientSession, _OwnerDispatch]]:
+    dispatch = _OwnerDispatch()
+    if on_handoff is None:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+            yield session, dispatch
+        return
+
+    # Constructing a POST does not transfer usage: DNS, connect or TLS may
+    # still fail or be cancelled before any request bytes can reach the owner.
+    trace = aiohttp.TraceConfig()
+    trace.on_request_headers_sent.append(dispatch.headers_sent)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=False, trace_configs=[trace]) as session:
+            yield session, dispatch
+    finally:
+        if dispatch.sent:
+            on_handoff()
+
+
 class HTTPBridgeOwnerClient:
     async def stream_responses(
         self,
@@ -177,6 +211,7 @@ class HTTPBridgeOwnerClient:
         context: HTTPBridgeForwardContext,
         request_started_at: float,
         proxy_request_budget_seconds: float,
+        on_handoff: Callable[[], object] | None = None,
         on_response_wait: Callable[[], None] | None = None,
         on_response_ready: Callable[[], None] | None = None,
     ) -> AsyncIterator[str]:
@@ -187,14 +222,19 @@ class HTTPBridgeOwnerClient:
         )
         if on_response_wait is not None:
             on_response_wait()
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
+        async with _owner_forward_session(timeout, on_handoff) as (session, dispatch):
             async with session.post(
                 f"{owner_endpoint}{HTTP_BRIDGE_INTERNAL_FORWARD_PATH}",
                 json=payload.model_dump_for_forwarding(),
                 headers=build_owner_forward_headers(headers=headers, payload=payload, context=context),
                 skip_auto_headers=_OWNER_FORWARD_SKIP_AUTO_HEADERS,
             ) as response:
+                # A non-200 alone is ambiguous: the owner might have settled
+                # a submitted request before returning the startup error.
+                dispatch.sent = True
                 if response.status != 200:
+                    if on_handoff is not None and response.headers.get(HTTP_BRIDGE_RESERVATION_DECLINED_HEADER) == "1":
+                        dispatch.sent = False
                     payload_text = await response.text()
                     raise ProxyResponseError(
                         response.status,

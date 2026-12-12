@@ -1,5 +1,6 @@
+import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp, Plus, Search } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -13,69 +14,43 @@ import {
 import { AccountListItem } from "@/features/accounts/components/account-list-item";
 import { AddAccountDialog } from "@/features/accounts/components/add-account-dialog";
 import { WindowsOauthHelp } from "@/features/accounts/components/windows-oauth-help";
-import type { AccountSummary } from "@/features/accounts/schemas";
-import {
-  ACCOUNT_SORT_OPTIONS,
-  DEFAULT_ACCOUNT_SORT_MODE,
-  sortAccountsForDisplay,
-  type AccountSortMode,
-} from "@/features/accounts/sorting";
-import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
+import { ALL_PLANS, type useAccountList } from "@/features/accounts/hooks/use-account-list";
+import { ACCOUNT_SORT_OPTIONS, type AccountSortMode } from "@/features/accounts/sorting";
 import { formatSlug } from "@/utils/formatters";
 
 const STATUS_FILTER_OPTIONS = ["all", "active", "paused", "rate_limited", "quota_exceeded", "reauth_required", "deactivated"];
 
 export type AccountListProps = {
-  accounts: AccountSummary[];
+  list: ReturnType<typeof useAccountList>;
   selectedAccountId: string | null;
   onSelect: (accountId: string) => void;
   onOpenImport: () => void;
   onOpenOauth: () => void;
-  sortMode?: AccountSortMode;
   onSortModeChange?: (sortMode: AccountSortMode) => void;
   readOnly?: boolean;
 };
 
 export function AccountList({
-  accounts,
+  list,
   selectedAccountId,
   onSelect,
   onOpenImport,
   onOpenOauth,
-  sortMode,
   onSortModeChange,
   readOnly = false,
 }: AccountListProps) {
-  const [search, setSearch] = useState("");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const { t } = useTranslation();
   const [helpOpen, setHelpOpen] = useState(false);
   const [chooserOpen, setChooserOpen] = useState(false);
-  const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
-  const activeSortMode = sortMode ?? DEFAULT_ACCOUNT_SORT_MODE;
-
-  const filtered = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    return sortAccountsForDisplay(accounts, quotaDisplay, activeSortMode).filter((account) => {
-      if (statusFilter !== "all" && account.status !== statusFilter) {
-        return false;
-      }
-      if (!needle) {
-        return true;
-      }
-      return (
-        account.email.toLowerCase().includes(needle) ||
-        (account.alias?.toLowerCase().includes(needle) ?? false) ||
-        account.displayName.toLowerCase().includes(needle) ||
-        account.accountId.toLowerCase().includes(needle) ||
-        account.planType.toLowerCase().includes(needle)
-      );
-    });
-  }, [accounts, quotaDisplay, search, statusFilter, activeSortMode]);
+  const {
+    filtered, plans, activeSortMode,
+    search, setSearch, planFilter, setPlanFilter, statusFilter, setStatusFilter,
+  } = list;
 
   return (
     <div className="min-w-0 space-y-3">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <div className="relative min-w-0 sm:col-span-2">
+        <div className="relative min-w-0">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground/60" aria-hidden />
           <Input
             placeholder="Search accounts..."
@@ -84,6 +59,17 @@ export function AccountList({
             className="h-8 pl-8"
           />
         </div>
+        <Select value={planFilter} onValueChange={setPlanFilter}>
+          <SelectTrigger size="sm" className="w-full min-w-0" aria-label={t("accounts.list.planFilterAria")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={ALL_PLANS}>{t("accounts.list.allPlans")}</SelectItem>
+            {plans.map((plan) => (
+              <SelectItem key={plan} value={`plan:${plan}`}>{formatSlug(plan)}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
         <Select value={statusFilter} onValueChange={setStatusFilter}>
           <SelectTrigger
             size="sm"

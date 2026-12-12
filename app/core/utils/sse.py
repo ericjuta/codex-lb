@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import AsyncIterator, Mapping
 
 from app.core.errors import ResponseFailedEvent
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_dict
-from app.core.utils.shared_future import wait_on_shared_future
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation, wait_on_shared_future
 
 type JsonPayload = Mapping[str, JsonValue] | ResponseFailedEvent
 
@@ -37,10 +38,6 @@ async def inject_sse_keepalives(
 
     A non-positive ``interval_seconds`` disables injection entirely.
     """
-    if interval_seconds <= 0:
-        async for chunk in source:
-            yield chunk
-        return
 
     async def _next_chunk(it: AsyncIterator[str]) -> str:
         return await it.__anext__()
@@ -48,33 +45,48 @@ async def inject_sse_keepalives(
     iterator = source.__aiter__()
     pending: asyncio.Task[str] | None = None
     try:
+        if interval_seconds <= 0:
+            async for chunk in iterator:
+                yield chunk
+            return
+
         while True:
             if pending is None:
                 pending = asyncio.create_task(_next_chunk(iterator))
             try:
-                # Not ``wait_for(shield(pending))``: Python 3.14's shield
-                # leaks a done-callback onto ``pending`` at every keepalive
-                # timeout, so a quiet upstream accumulates callbacks (and
-                # O(n) remove scans) until the next chunk arrives.
-                chunk = await wait_on_shared_future(
-                    pending,
-                    timeout=interval_seconds,
-                )
-            except asyncio.TimeoutError:
-                yield keepalive_frame
-                continue
+                # Avoid repeated shield() callbacks on the same task (Python 3.14).
+                try:
+                    chunk = await wait_on_shared_future(pending, timeout=interval_seconds)
+                except TimeoutError:
+                    if not pending.done():
+                        yield keepalive_frame
+                        continue
+                    # A source timeout is terminal. If the idle timer raced a
+                    # settled read, honor the actual chunk, error or exhaustion.
+                    chunk = pending.result()
             except StopAsyncIteration:
-                pending = None
-                break
+                return
             pending = None
             yield chunk
     finally:
-        if pending is not None and not pending.done():
+        # The source can hold an account lease. A cancelled closer must still
+        # release it, so cleanup runs to completion before cancellation resumes.
+        cancellation = await _await_cleanup_deferring_cancellation(_close_keepalive_source(pending, iterator))
+        if cancellation is not None:
+            raise cancellation
+
+
+async def _close_keepalive_source(pending: asyncio.Task[str] | None, iterator: AsyncIterator[str]) -> None:
+    if pending is not None:
+        if not pending.done():
             pending.cancel()
-            try:
-                await pending
-            except BaseException:
-                pass
+        await asyncio.gather(pending, return_exceptions=True)
+    close = getattr(iterator, "aclose", None)
+    if callable(close):
+        try:
+            await close()
+        except Exception:
+            logging.getLogger(__name__).warning("Failed to close SSE source", exc_info=True)
 
 
 def format_sse_event(payload: JsonPayload) -> str:

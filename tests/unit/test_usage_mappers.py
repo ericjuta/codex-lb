@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from app.core.usage.types import UsageWindowRow
-from app.db.models import UsageHistory
-from app.modules.usage.mappers import usage_history_to_window_row
+from app.db.models import Account, UsageHistory
+from app.modules.usage.mappers import select_current_usage, usage_history_to_window_row
 
 pytestmark = pytest.mark.unit
 
@@ -55,3 +55,27 @@ def test_returns_distinct_rows_per_entry() -> None:
     rows = [usage_history_to_window_row(e) for e in (a, b)]
     assert [r.account_id for r in rows] == ["acc-a", "acc-b"]
     assert [r.used_percent for r in rows] == [pytest.approx(10.0), pytest.approx(20.0)]
+
+
+@pytest.mark.parametrize(
+    ("primary_seconds", "secondary_seconds", "keep_primary"),
+    [(5, 6, True), (6, 5, True), (1, 6, True), (0, 6, False), (-1, 6, False)],
+)
+def test_select_current_usage_after_monthly_is_superseded(
+    primary_seconds: int, secondary_seconds: int, keep_primary: bool
+) -> None:
+    monthly = _entry(window_minutes=43_800)
+    account = Account(id=monthly.account_id, plan_type="promax")
+    primary = _entry(
+        window_minutes=300, used_percent=10, recorded_at=monthly.recorded_at + timedelta(seconds=primary_seconds)
+    )
+    secondary = _entry(
+        window_minutes=10_080, used_percent=20, recorded_at=monthly.recorded_at + timedelta(seconds=secondary_seconds)
+    )
+
+    current = select_current_usage([account], {account.id: primary}, {account.id: secondary}, {account.id: monthly})
+
+    assert current.primary == ({account.id: primary} if keep_primary else {})
+    assert current.secondary == {account.id: secondary}
+    assert current.monthly == {}
+    assert current.history_since == {account.id: monthly.recorded_at + timedelta(seconds=5, microseconds=1)}

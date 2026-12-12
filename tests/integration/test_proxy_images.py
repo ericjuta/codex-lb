@@ -309,18 +309,20 @@ async def test_images_generations_auth_rejection_records_route_observability(asy
 
 
 @pytest.mark.asyncio
-async def test_images_generations_rejects_transparent_background(async_client):
+async def test_images_generations_rejects_transparent_jpeg(async_client):
+    """Reject transparent JPEG requests with an output_format validation error."""
     response = await async_client.post(
         "/v1/images/generations",
         json={
             "model": "gpt-image-2",
             "prompt": "a red circle",
             "background": "transparent",
+            "output_format": "jpeg",
         },
     )
     assert response.status_code == 400
     body = response.json()
-    assert body["error"]["param"] == "background"
+    assert body["error"]["param"] == "output_format"
 
 
 @pytest.mark.asyncio
@@ -1842,3 +1844,211 @@ class _NeverReadStream(AsyncByteStream):
         self.iterated = True
         raise AssertionError("request body must not be consumed")
         yield b""  # pragma: no cover
+
+
+@pytest.fixture
+def transparent_upstream(monkeypatch):
+    """Capture forwarded image requests and return deterministic upstream image bytes."""
+    captured: list[Any] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        """Emit completed image events carrying the requested settings and fixed bytes."""
+        del headers, access_token, account_id, kwargs
+        captured.append(payload)
+        tool = cast(dict[str, Any], payload.tools[0])
+        yield _sse(
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "image_generation_call",
+                    "id": "ig_transparent",
+                    "status": "completed",
+                    "result": base64.b64encode(b"unaltered-upstream-image-bytes").decode(),
+                    "size": tool["size"],
+                    "quality": tool["quality"],
+                    "background": tool["background"],
+                    "output_format": tool["output_format"],
+                },
+            }
+        )
+        yield _sse({"type": "response.completed", "response": {"id": "resp_transparent"}})
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        """Keep the fixture account usable without a network token refresh."""
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    return captured
+
+
+def assert_transparency_forwarding(payload, *, output_format: str, background: str, is_edit: bool) -> None:
+    """Verify image settings and edit input reach the existing Responses pipeline."""
+    tool = cast(dict[str, Any], payload.tools[0])
+    assert tool["model"] == "gpt-image-2"
+    assert tool["quality"] == "high"
+    assert tool["size"] == "1536x1024"
+    assert tool["background"] == background
+    assert tool["output_format"] == output_format
+    assert "input_fidelity" not in tool
+    if is_edit:
+        assert tool["action"] == "edit"
+        content = cast(list[dict[str, Any]], payload.input[0]["content"])
+        assert content[1]["image_url"] == "data:image/png;base64,aW5wdXQtaW1hZ2U="
+
+
+def assert_unaltered_image_response(response, *, stream: bool, is_edit: bool, output_format: str, background: str):
+    """Verify JSON and SSE responses preserve upstream image bytes and metadata."""
+    assert response.status_code == 200, response.text
+    if stream:
+        event_type = "image_edit.completed" if is_edit else "image_generation.completed"
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        completed = [event for event in events if event.get("type") == event_type]
+        assert len(completed) == 1
+        assert completed[0]["background"] == background
+        assert completed[0]["output_format"] == output_format
+        assert completed[0]["quality"] == "high"
+        assert completed[0]["size"] == "1536x1024"
+        result = completed[0]["b64_json"]
+    else:
+        result = response.json()["data"][0]["b64_json"]
+    assert base64.b64decode(result) == b"unaltered-upstream-image-bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_format", ["png", "webp"])
+@pytest.mark.parametrize("background", ["transparent", "opaque"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_images_background_settings_round_trip(
+    async_client, transparent_upstream, output_format, background, stream
+):
+    """Preserve transparent and opaque generation settings."""
+    await _import_account(async_client, "acc_transparency", "transparency@example.com")
+    response = await async_client.post(
+        "/v1/images/generations",
+        json={
+            "model": "gpt-image-2",
+            "prompt": "silver ring",
+            "background": background,
+            "output_format": output_format,
+            "quality": "high",
+            "size": "1536x1024",
+            "stream": stream,
+        },
+    )
+    assert_unaltered_image_response(
+        response, stream=stream, is_edit=False, output_format=output_format, background=background
+    )
+    assert len(transparent_upstream) == 1
+    assert_transparency_forwarding(
+        transparent_upstream[0], output_format=output_format, background=background, is_edit=False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output_format", ["png", "webp"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_images_transparent_edits_round_trip(async_client, transparent_upstream, output_format, stream):
+    """Preserve transparent PNG and WebP edits through multipart."""
+    await _import_account(async_client, "acc_transparency_edit", "transparency-edit@example.com")
+    fields = {
+        "model": "gpt-image-2",
+        "prompt": "engrave the silver ring, preserve transparency",
+        "background": "transparent",
+        "output_format": output_format,
+        "quality": "high",
+        "size": "1536x1024",
+        "stream": stream,
+    }
+    response = await async_client.post(
+        "/v1/images/edits",
+        data={**fields, "stream": str(stream).lower()},
+        files={"image": ("source.png", b"input-image", "image/png")},
+    )
+    assert_unaltered_image_response(
+        response, stream=stream, is_edit=True, output_format=output_format, background="transparent"
+    )
+    assert len(transparent_upstream) == 1
+    assert_transparency_forwarding(
+        transparent_upstream[0], output_format=output_format, background="transparent", is_edit=True
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/v1/images/generations",
+        "/v1/images/edits",
+    ],
+)
+async def test_transparent_jpeg_never_reaches_upstream(async_client, transparent_upstream, route):
+    """Reject unsupported transparent JPEG output before any upstream image request."""
+    await _import_account(async_client, "acc_jpeg", "jpeg@example.com")
+    fields = {"model": "gpt-image-2", "prompt": "ring", "background": "transparent", "output_format": "jpeg"}
+    if route == "/v1/images/edits":
+        response = await async_client.post(route, data=fields, files={"image": ("ring.png", b"input", "image/png")})
+    else:
+        response = await async_client.post(route, json=fields)
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert response.json()["error"]["param"] == "output_format"
+    assert transparent_upstream == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_transparent_images_propagate_upstream_rejection(async_client, monkeypatch, stream):
+    """Preserve upstream transparency errors for JSON and streaming generation requests."""
+    from app.core.clients.proxy import ProxyResponseError
+
+    await _import_account(async_client, "acc_transparency_error", "transparency-error@example.com")
+    calls = []
+
+    async def fake_stream(payload, headers, access_token, account_id, **kwargs):
+        """Raise a deterministic upstream error before returning any image events."""
+        del headers, access_token, account_id, kwargs
+        calls.append(payload)
+        if False:  # pragma: no cover - generator marker
+            yield ""
+        raise ProxyResponseError(
+            status_code=400,
+            payload={
+                "error": {
+                    "message": "Transparent background unavailable on this upstream route",
+                    "type": "invalid_request_error",
+                    "code": "unsupported_background",
+                    "param": "background",
+                }
+            },
+        )
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        """Isolate upstream error handling from account token refreshes."""
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    response = await async_client.post(
+        "/v1/images/generations",
+        json={
+            "model": "gpt-image-2",
+            "prompt": "ring",
+            "background": "transparent",
+            "output_format": "png",
+            "stream": stream,
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"] == {
+        "message": "Transparent background unavailable on this upstream route",
+        "type": "invalid_request_error",
+        "code": "unsupported_background",
+        "param": "background",
+    }
+    assert len(calls) == 1
+    assert cast(dict[str, Any], calls[0].tools[0])["model"] == "gpt-image-2"
+    assert cast(dict[str, Any], calls[0].tools[0])["background"] == "transparent"

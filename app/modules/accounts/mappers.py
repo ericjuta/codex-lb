@@ -114,18 +114,26 @@ def _account_to_summary(
 ) -> AccountSummary:
     plan_type = coerce_account_plan_type(account.plan_type, DEFAULT_PLAN)
     auth_status = _build_auth_status(account, encryptor) if include_auth else None
+    if (
+        monthly_usage is not None
+        and usage_core.select_long_window_entry(
+            account=account,
+            primary_entry=primary_usage,
+            secondary_entry=secondary_usage,
+            monthly_entry=monthly_usage,
+        )
+        is monthly_usage
+    ):
+        # Replaced rows must not supply stale credit overrides or recovery evidence.
+        primary_usage = secondary_usage = None
+    else:
+        monthly_usage = None
     effective_primary_usage, effective_secondary_usage = _effective_usage_windows(
         primary_usage,
         secondary_usage,
     )
-
-    if monthly_usage is not None and usage_core.capacity_for_plan(plan_type, "monthly") is None:
-        monthly_usage = None
     monthly_used_percent = _normalize_used_percent(monthly_usage)
     monthly_remaining_percent = usage_core.remaining_percent_from_used(monthly_used_percent)
-    if monthly_usage is not None:
-        effective_primary_usage = None
-        effective_secondary_usage = None
 
     weekly_only_usage = (
         effective_primary_usage is None
@@ -157,7 +165,6 @@ def _account_to_summary(
     rate_limit_has_post_block_evidence = account.blocked_at is None
     if account.status == AccountStatus.RATE_LIMITED and account.blocked_at is not None:
         recovery_entry = _rate_limited_recovery_entry(
-            account=account,
             primary_usage=primary_usage,
             long_window_usage=long_quota_usage,
             now_epoch=now_epoch,
@@ -400,18 +407,11 @@ def _effective_status_from_usage(
 
 def _rate_limited_recovery_entry(
     *,
-    account: Account,
     primary_usage: UsageHistory | None,
     long_window_usage: UsageHistory | None,
     now_epoch: int,
 ) -> UsageHistory | None:
     """Select the same recovery-evidence window used by account routing."""
-    if (
-        long_window_usage is not None
-        and long_window_usage.window == "monthly"
-        and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None
-    ):
-        return long_window_usage
     if primary_usage is None:
         return long_window_usage
     if long_window_usage is None:

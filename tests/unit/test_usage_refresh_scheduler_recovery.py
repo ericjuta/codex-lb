@@ -613,6 +613,65 @@ async def test_reconcile_recoverable_account_statuses_restores_quota_exceeded_fr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("monthly_age", "initial_status", "balance", "expected_recovered"),
+    [
+        (1, AccountStatus.RATE_LIMITED, None, 0),
+        (30, AccountStatus.RATE_LIMITED, None, 0),
+        (120, AccountStatus.RATE_LIMITED, None, 1),
+        (1, AccountStatus.QUOTA_EXCEEDED, None, 0),
+        (1, AccountStatus.QUOTA_EXCEEDED, 5.0, 1),
+    ],
+)
+async def test_paid_recovery_uses_observed_monthly_only_while_current(
+    monkeypatch: pytest.MonkeyPatch,
+    monthly_age: int,
+    initial_status: AccountStatus,
+    balance: float | None,
+    expected_recovered: int,
+) -> None:
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+    account = _make_account(
+        "acc_paid_monthly",
+        status=initial_status,
+        plan_type="team",
+        reset_at=int(now - 120),
+        blocked_at=int(now - 3600),
+    )
+    primary = _make_usage(
+        account.id,
+        window="primary",
+        used_percent=5.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=300,
+    )
+    monthly = _make_usage(
+        account.id,
+        window="monthly",
+        used_percent=100.0,
+        reset_at=int(now + 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - monthly_age),
+        window_minutes=43800,
+    )
+    monthly.credits_balance = balance
+    accounts = StubAccountsRepository([account])
+    usage = StubUsageRepository(primary={account.id: primary}, monthly={account.id: monthly})
+
+    recovered = await refresh_scheduler_module.reconcile_recoverable_account_statuses(
+        accounts_repo=accounts,
+        usage_repo=usage,
+        accounts=[account],
+    )
+
+    assert recovered == expected_recovered
+    assert account.status == (AccountStatus.ACTIVE if expected_recovered else initial_status)
+
+
+@pytest.mark.asyncio
 async def test_reconcile_recoverable_account_statuses_restores_quota_exceeded_from_fresh_monthly(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

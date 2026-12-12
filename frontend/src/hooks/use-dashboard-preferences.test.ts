@@ -45,6 +45,34 @@ describe("useDashboardPreferencesStore", () => {
     expect(window.localStorage.getItem("codex-lb-dashboard-account-view-mode")).toBe("list");
   });
 
+  it("restores a valid dashboard display mode", async () => {
+    window.localStorage.setItem("codex-lb-dashboard-display-mode", "requestHeatmap");
+    const { useDashboardPreferencesStore } = await import("@/hooks/use-dashboard-preferences");
+
+    useDashboardPreferencesStore.getState().initializePreferences();
+
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("requestHeatmap");
+  });
+
+  it("falls back to weekly pace for an invalid dashboard display mode", async () => {
+    window.localStorage.setItem("codex-lb-dashboard-display-mode", "invalid");
+    const { useDashboardPreferencesStore } = await import("@/hooks/use-dashboard-preferences");
+
+    useDashboardPreferencesStore.getState().initializePreferences();
+
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("weeklyPace");
+    expect(window.localStorage.getItem("codex-lb-dashboard-display-mode")).toBe("weeklyPace");
+  });
+
+  it("persists dashboard display mode updates", async () => {
+    const { useDashboardPreferencesStore } = await import("@/hooks/use-dashboard-preferences");
+
+    useDashboardPreferencesStore.getState().setDashboardDisplayMode("requestHeatmap");
+
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("requestHeatmap");
+    expect(window.localStorage.getItem("codex-lb-dashboard-display-mode")).toBe("requestHeatmap");
+  });
+
   it("persists account list sort updates", async () => {
     const { useDashboardPreferencesStore } = await import("@/hooks/use-dashboard-preferences");
 
@@ -82,5 +110,32 @@ describe("useDashboardPreferencesStore", () => {
 
     expect(useDashboardPreferencesStore.getState().accountListSort).toBeNull();
     expect(window.localStorage.getItem("codex-lb-dashboard-account-list-sort")).toBeNull();
+  });
+
+  it("keeps in-memory dashboard display mode when storage writes throw", async () => {
+    const quotaError = new DOMException("Storage quota exceeded", "QuotaExceededError");
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: () => null,
+        setItem: (key: string) => {
+          if (key === "codex-lb-dashboard-display-mode") {
+            throw quotaError;
+          }
+        },
+        removeItem: () => {},
+        clear: () => {},
+      },
+    });
+    const { useDashboardPreferencesStore } = await import("@/hooks/use-dashboard-preferences");
+
+    expect(() => useDashboardPreferencesStore.getState().initializePreferences()).not.toThrow();
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("weeklyPace");
+    expect(useDashboardPreferencesStore.getState().initialized).toBe(true);
+
+    expect(() =>
+      useDashboardPreferencesStore.getState().setDashboardDisplayMode("requestHeatmap"),
+    ).not.toThrow();
+    expect(useDashboardPreferencesStore.getState().dashboardDisplayMode).toBe("requestHeatmap");
   });
 });

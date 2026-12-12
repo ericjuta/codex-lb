@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import sys
 import time
 from dataclasses import replace
@@ -15,7 +16,7 @@ from app.core.auth.refresh import RefreshError
 from app.core.balancer import failover_decision
 from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import ProxyResponseError, _resolve_stream_transport, pop_stream_timeout_overrides
-from app.core.errors import openai_error, response_failed_event
+from app.core.errors import ResponseFailedEvent, openai_error, response_failed_event
 from app.core.openai.requests import ResponsesRequest, extract_input_file_ids
 from app.core.resilience.network_recovery import (
     NetworkRecoveryDecision,
@@ -24,7 +25,7 @@ from app.core.resilience.network_recovery import (
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.retry import backoff_seconds
-from app.core.utils.shared_future import _await_task_deferring_cancellation
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation, _await_task_deferring_cancellation
 from app.core.utils.sse import format_sse_event
 from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import ApiKeyData, ApiKeyUsageReservationData
@@ -40,6 +41,8 @@ from app.modules.proxy._service.support import (
     _LOCAL_ACCOUNT_CAP_ERROR_CODES,
     _account_capacity_wait_payload,
     _account_selection_recovery_sleep_seconds,
+    _DeferredKeyedStreamHealthPenalty,
+    _LocalStreamReservation,
     _request_log_useragent_fields,
     _RetryableStreamError,
     _signal_propagated_capacity_startup_wait,
@@ -71,6 +74,7 @@ from app.modules.proxy.helpers import (
     keeps_account_in_the_walk,
 )
 from app.modules.proxy.load_balancer import AccountLease, AccountSelection
+from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 
 _REQUEST_TRANSPORT_HTTP = "http"
 _REQUEST_TRANSPORT_WEBSOCKET = "websocket"
@@ -149,6 +153,8 @@ def _verified_cross_transport_fresh_replay(
         if len(matching_states) != 1:
             return None
         continuity_state = matching_states[0]
+    if not continuity_state.last_completed_input_covers_context:
+        return None
     if not _facade()._input_prefix_matches_stored_context(
         input_value,
         stored_count=continuity_state.last_completed_input_count,
@@ -235,6 +241,23 @@ def _payload_size_estimate_bytes(payload: ResponsesRequest) -> int:
     return len(json.dumps(payload.to_payload(), ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
 
 
+def _response_failed_event_from_upstream_error(
+    code: str,
+    error: UpstreamError,
+    *,
+    response_id: str | None,
+) -> ResponseFailedEvent:
+    """Build a terminal event without dropping the upstream reset timestamp."""
+    message = str(error.get("message") or "Upstream error")
+    event = response_failed_event(code, message, response_id=response_id)
+    resets_at = error.get("resets_at")
+    if (isinstance(resets_at, int) and not isinstance(resets_at, bool)) or (
+        isinstance(resets_at, float) and math.isfinite(resets_at)
+    ):
+        event["response"]["error"]["resets_at"] = resets_at
+    return event
+
+
 class _StreamingRetryMixin:
     async def _stream_with_retry(
         self,
@@ -246,6 +269,7 @@ class _StreamingRetryMixin:
         openai_cache_affinity: bool,
         api_key: ApiKeyData | None,
         api_key_reservation: ApiKeyUsageReservationData | None,
+        local_reservation: _LocalStreamReservation | None = None,
         suppress_text_done_events: bool,
         request_transport: str,
         rewritten_file_account_id: str | None = None,
@@ -361,7 +385,7 @@ class _StreamingRetryMixin:
         file_preferred_account_id: str | None = rewritten_file_account_id
         require_preferred_account = False
         last_retryable_stream_error: _RetryableStreamError | None = None
-        pending_post_refresh_transient_penalties: list[tuple[Account, UpstreamError, str, int, int]] = []
+        pending_post_refresh_transient_penalties: list[tuple[_DeferredKeyedStreamHealthPenalty, int, int]] = []
         post_refresh_transient_replacement_selected = False
         require_security_work_authorized = False
         account_leases: list[AccountLease] = []
@@ -382,7 +406,11 @@ class _StreamingRetryMixin:
                 account_leases.remove(lease)
             except ValueError:
                 pass
-            await proxy._load_balancer.release_account_lease(lease)
+            release = proxy._load_balancer.release_account_lease(lease)
+            if local_reservation is None:
+                await release
+            elif cancellation := await _await_cleanup_deferring_cancellation(release):
+                raise cancellation
 
         async def _settle_stream_usage_before_pending_penalty_core(
             current_settlement: _StreamSettlement,
@@ -409,24 +437,16 @@ class _StreamingRetryMixin:
             if apply_pending_penalty:
                 pending_penalties = list(pending_post_refresh_transient_penalties)
                 pending_post_refresh_transient_penalties.clear()
-                for pending_penalty in pending_penalties:
-                    (
-                        failed_account,
-                        transient_error_payload,
-                        transient_error_code,
-                        transient_http_status,
-                        transient_retry_count,
-                    ) = pending_penalty
-                    await proxy._handle_stream_error(
-                        failed_account,
-                        transient_error_payload,
-                        transient_error_code,
-                        http_status=transient_http_status,
-                        model=payload.model,
-                    )
-                    if transient_retry_count > 1:
-                        await proxy._load_balancer.record_errors(
-                            failed_account, transient_retry_count - 1, model=payload.model
+                for penalty, http_status, retry_count in pending_penalties:
+                    error = penalty.error_at_settlement(time.time())
+                    if error is not None:
+                        await _write_post_terminal_health(
+                            penalty.account,
+                            error,
+                            penalty.code,
+                            model=penalty.model,
+                            http_status=http_status,
+                            retry_count=retry_count,
                         )
             return settled_result
 
@@ -471,6 +491,30 @@ class _StreamingRetryMixin:
                 return settled
             return True
 
+        async def _write_post_terminal_health(
+            account: Account,
+            error: UpstreamError,
+            code: str,
+            *,
+            model: str | None,
+            http_status: int | None = None,
+            retry_count: int = 1,
+        ) -> None:
+            try:
+                if http_status is None:
+                    await proxy._handle_stream_error(account, error, code, model=model)
+                else:
+                    await proxy._handle_stream_error(account, error, code, http_status=http_status, model=model)
+                if retry_count > 1:
+                    await proxy._load_balancer.record_errors(account, retry_count - 1, model=model)
+            except Exception:
+                logger.warning(
+                    "Failed to write post-terminal stream health account_id=%s request_id=%s",
+                    account.id,
+                    request_id,
+                    exc_info=True,
+                )
+
         async def _finalize_terminal_settlement_after_downstream_close(
             current_settlement: _StreamSettlement,
             account: Account,
@@ -489,7 +533,7 @@ class _StreamingRetryMixin:
                 if not settled:
                     return
                 if current_settlement.account_health_error:
-                    await proxy._handle_stream_error(
+                    await _write_post_terminal_health(
                         account,
                         _stream_settlement_error_payload(current_settlement),
                         current_settlement.error_code or "upstream_error",
@@ -547,7 +591,7 @@ class _StreamingRetryMixin:
                 start=start,
                 error_code="upstream_request_timeout",
                 error_message="Proxy request budget exhausted",
-                reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                reasoning_effort=client_reasoning_effort_for_log(payload),
                 service_tier=payload.service_tier,
                 transport=request_transport,
                 upstream_transport=upstream_stream_transport,
@@ -714,9 +758,13 @@ class _StreamingRetryMixin:
                     if settlement.account_health_error:
                         pending_post_refresh_transient_penalties.append(
                             (
-                                account,
-                                _stream_settlement_error_payload(settlement),
-                                settlement.error_code or "upstream_error",
+                                _DeferredKeyedStreamHealthPenalty(
+                                    account,
+                                    _stream_settlement_error_payload(settlement),
+                                    settlement.error_code or "upstream_error",
+                                    payload.model,
+                                    time.time(),
+                                ),
                                 502,
                                 transient_retries,
                             )
@@ -726,9 +774,9 @@ class _StreamingRetryMixin:
                         setattr(retry_exc, _POST_REFRESH_TRANSIENT_EXHAUSTED_ATTR, True)
                         raise retry_exc from exc
                     yield format_sse_event(
-                        response_failed_event(
+                        _response_failed_event_from_upstream_error(
                             exc.code,
-                            error_message,
+                            exc.error,
                             response_id=settlement.response_id or request_id,
                         )
                     )
@@ -827,7 +875,7 @@ class _StreamingRetryMixin:
                     status="error",
                     error_code=error_code,
                     error_message=error_message,
-                    reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                    reasoning_effort=client_reasoning_effort_for_log(payload),
                     transport=request_transport,
                     upstream_transport=upstream_stream_transport,
                     service_tier=payload.service_tier,
@@ -894,6 +942,9 @@ class _StreamingRetryMixin:
                 affinity = replace(affinity, reallocate_sticky=True)
             return True
 
+        # From here the retry finally (or its tracked settlement) owns usage.
+        if local_reservation is not None:
+            local_reservation.take()
         try:
             if payload.previous_response_id is not None:
                 previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
@@ -938,7 +989,7 @@ class _StreamingRetryMixin:
                             status="error",
                             error_code="previous_response_owner_unavailable",
                             error_message=message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
                             service_tier=payload.service_tier,
@@ -982,7 +1033,7 @@ class _StreamingRetryMixin:
                         start=start,
                         error_code="upstream_request_timeout",
                         error_message="Proxy request budget exhausted",
-                        reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                        reasoning_effort=client_reasoning_effort_for_log(payload),
                         service_tier=payload.service_tier,
                         transport=request_transport,
                         upstream_transport=upstream_stream_transport,
@@ -1029,7 +1080,7 @@ class _StreamingRetryMixin:
                                 start=start,
                                 error_code="upstream_request_timeout",
                                 error_message="Proxy request budget exhausted",
-                                reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                                reasoning_effort=client_reasoning_effort_for_log(payload),
                                 service_tier=payload.service_tier,
                                 transport=request_transport,
                                 upstream_transport=upstream_stream_transport,
@@ -1189,7 +1240,7 @@ class _StreamingRetryMixin:
                             status="error",
                             error_code=error_code,
                             error_message=no_accounts_msg,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
                             service_tier=payload.service_tier,
@@ -1230,9 +1281,9 @@ class _StreamingRetryMixin:
                         raise last_transient_exc
                     if last_retryable_stream_error is not None:
                         error_message = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                        event = response_failed_event(
+                        event = _response_failed_event_from_upstream_error(
                             last_retryable_stream_error.code,
-                            error_message,
+                            last_retryable_stream_error.error,
                             response_id=request_id,
                         )
                         yield format_sse_event(event)
@@ -1245,7 +1296,7 @@ class _StreamingRetryMixin:
                             status="error",
                             error_code=last_retryable_stream_error.code,
                             error_message=error_message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
                             service_tier=payload.service_tier,
@@ -1279,7 +1330,7 @@ class _StreamingRetryMixin:
                             status="error",
                             error_code="previous_response_owner_unavailable",
                             error_message=message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
                             service_tier=payload.service_tier,
@@ -1314,7 +1365,7 @@ class _StreamingRetryMixin:
                             status="error",
                             error_code=last_security_work_retry_error.code,
                             error_message=message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
                             service_tier=payload.service_tier,
@@ -1344,7 +1395,7 @@ class _StreamingRetryMixin:
                         status="error",
                         error_code=error_code,
                         error_message=no_accounts_msg,
-                        reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                        reasoning_effort=client_reasoning_effort_for_log(payload),
                         transport=request_transport,
                         upstream_transport=upstream_stream_transport,
                         service_tier=payload.service_tier,
@@ -1409,7 +1460,7 @@ class _StreamingRetryMixin:
                             status="error",
                             error_code="previous_response_owner_unavailable",
                             error_message=message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
                             service_tier=payload.service_tier,
@@ -1437,7 +1488,7 @@ class _StreamingRetryMixin:
                             start=start,
                             error_code="upstream_request_timeout",
                             error_message="Proxy request budget exhausted",
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             service_tier=payload.service_tier,
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
@@ -1459,7 +1510,7 @@ class _StreamingRetryMixin:
                             start=start,
                             error_code="upstream_proxy_unavailable",
                             error_message=message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             service_tier=payload.service_tier,
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
@@ -1548,7 +1599,7 @@ class _StreamingRetryMixin:
                             start=start,
                             error_code="upstream_unavailable",
                             error_message=message,
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             service_tier=payload.service_tier,
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
@@ -1583,7 +1634,7 @@ class _StreamingRetryMixin:
                             start=start,
                             error_code="upstream_request_timeout",
                             error_message="Proxy request budget exhausted",
-                            reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                            reasoning_effort=client_reasoning_effort_for_log(payload),
                             service_tier=payload.service_tier,
                             transport=request_transport,
                             upstream_transport=upstream_stream_transport,
@@ -1693,9 +1744,9 @@ class _StreamingRetryMixin:
                                 else:
                                     error_code = tex.code
                                     error_message = str(tex.error.get("message") or "Upstream error")
-                                    event = response_failed_event(
+                                    event = _response_failed_event_from_upstream_error(
                                         error_code or "upstream_error",
-                                        error_message,
+                                        tex.error,
                                         response_id=failed_response_id,
                                     )
                                 if isinstance(tex, ProxyResponseError):
@@ -1729,10 +1780,11 @@ class _StreamingRetryMixin:
                                 )
                                 settled = await _settle_stream_usage_before_pending_penalty(settlement)
                                 if settled and settlement.account_health_error:
-                                    await proxy._handle_stream_error(
+                                    await _write_post_terminal_health(
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
+                                        http_status=tex.status_code if isinstance(tex, ProxyResponseError) else None,
                                         model=payload.model,
                                     )
                                 return
@@ -1856,7 +1908,13 @@ class _StreamingRetryMixin:
                                     # API-key reservation settlement, which runs before the
                                     # queued penalties are applied.
                                     pending_post_refresh_transient_penalties.append(
-                                        (account, previsible_upstream_error, code, tex.status_code, 1)
+                                        (
+                                            _DeferredKeyedStreamHealthPenalty(
+                                                account, previsible_upstream_error, code, payload.model, time.time()
+                                            ),
+                                            tex.status_code,
+                                            1,
+                                        )
                                     )
                                 else:
                                     classified = await proxy._handle_stream_error(
@@ -1991,7 +2049,7 @@ class _StreamingRetryMixin:
                         else:
                             settled = await _settle_stream_usage_before_pending_penalty(settlement)
                             if settled and settlement.account_health_error:
-                                await proxy._handle_stream_error(
+                                await _write_post_terminal_health(
                                     account,
                                     _stream_settlement_error_payload(settlement),
                                     settlement.error_code or "upstream_error",
@@ -2060,7 +2118,7 @@ class _StreamingRetryMixin:
                     else:
                         health_write_allowed = await _settle_stream_usage_before_pending_penalty(settlement)
                         if health_write_allowed and settlement.account_health_error:
-                            await proxy._handle_stream_error(
+                            await _write_post_terminal_health(
                                 account,
                                 _stream_settlement_error_payload(settlement),
                                 settlement.error_code or "upstream_error",
@@ -2103,7 +2161,7 @@ class _StreamingRetryMixin:
                                 start=start,
                                 error_code="upstream_request_timeout",
                                 error_message="Proxy request budget exhausted",
-                                reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                                reasoning_effort=client_reasoning_effort_for_log(payload),
                                 service_tier=payload.service_tier,
                                 transport=request_transport,
                                 upstream_transport=upstream_stream_transport,
@@ -2156,7 +2214,7 @@ class _StreamingRetryMixin:
                                 start=start,
                                 error_code="upstream_unavailable",
                                 error_message=message,
-                                reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                                reasoning_effort=client_reasoning_effort_for_log(payload),
                                 service_tier=payload.service_tier,
                                 transport=request_transport,
                                 upstream_transport=upstream_stream_transport,
@@ -2189,7 +2247,7 @@ class _StreamingRetryMixin:
                                 start=start,
                                 error_code="upstream_request_timeout",
                                 error_message="Proxy request budget exhausted",
-                                reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                                reasoning_effort=client_reasoning_effort_for_log(payload),
                                 service_tier=payload.service_tier,
                                 transport=request_transport,
                                 upstream_transport=upstream_stream_transport,
@@ -2254,7 +2312,7 @@ class _StreamingRetryMixin:
                                 )
                                 settled = await _settle_stream_usage_before_pending_penalty(settlement)
                                 if settled and settlement.account_health_error:
-                                    await proxy._handle_stream_error(
+                                    await _write_post_terminal_health(
                                         account,
                                         _stream_settlement_error_payload(settlement),
                                         settlement.error_code or "upstream_error",
@@ -2391,8 +2449,7 @@ class _StreamingRetryMixin:
                             yield format_sse_event(event)
                             return
                         current_account_penalty_queued = any(
-                            failed_account is account
-                            for failed_account, *_rest in pending_post_refresh_transient_penalties
+                            penalty.account is account for penalty, _, _ in pending_post_refresh_transient_penalties
                         )
                         ordered_settlement_required = bool(pending_post_refresh_transient_penalties)
                         if ordered_settlement_required:
@@ -2402,7 +2459,7 @@ class _StreamingRetryMixin:
                                 and settlement.account_health_error
                                 and not current_account_penalty_queued
                             ):
-                                await proxy._handle_stream_error(
+                                await _write_post_terminal_health(
                                     account,
                                     _stream_settlement_error_payload(settlement),
                                     settlement.error_code or "upstream_error",
@@ -2501,9 +2558,9 @@ class _StreamingRetryMixin:
                 raise last_transient_exc
             if last_retryable_stream_error is not None:
                 retries_exhausted_msg = str(last_retryable_stream_error.error.get("message") or "Upstream error")
-                event = response_failed_event(
+                event = _response_failed_event_from_upstream_error(
                     last_retryable_stream_error.code,
-                    retries_exhausted_msg,
+                    last_retryable_stream_error.error,
                     response_id=request_id,
                 )
                 yield format_sse_event(event)
@@ -2517,7 +2574,7 @@ class _StreamingRetryMixin:
                         status="error",
                         error_code=last_retryable_stream_error.code,
                         error_message=retries_exhausted_msg,
-                        reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                        reasoning_effort=client_reasoning_effort_for_log(payload),
                         transport=request_transport,
                         upstream_transport=upstream_stream_transport,
                         service_tier=payload.service_tier,
@@ -2571,7 +2628,7 @@ class _StreamingRetryMixin:
                     status="error",
                     error_code="no_accounts",
                     error_message=retries_exhausted_msg,
-                    reasoning_effort=payload.reasoning.effort if payload.reasoning else None,
+                    reasoning_effort=client_reasoning_effort_for_log(payload),
                     transport=request_transport,
                     upstream_transport=upstream_stream_transport,
                     service_tier=payload.service_tier,
@@ -2583,25 +2640,36 @@ class _StreamingRetryMixin:
         finally:
             if not upstream_transport_metric_recorded:
                 _record_upstream_transport_metric_once(upstream_transport_metric_status or "error")
-            for account_lease in account_leases:
-                await proxy._load_balancer.release_account_lease(account_lease)
-            if (
-                not settled
-                and not settlement.usage_settlement_transferred
-                and api_key is not None
-                and api_key_reservation is not None
-            ):
-                release_coro = proxy._release_unsettled_stream_api_key_usage(
-                    api_key=api_key,
-                    api_key_reservation=api_key_reservation,
-                    request_id=request_id,
-                )
-                current_task = asyncio.current_task()
-                if current_task is not None and current_task.cancelling():
-                    proxy._schedule_cancel_safe_cleanup(
-                        release_coro,
-                        action="release_stream_api_key_reservation",
+
+            async def release_remaining() -> None:
+                for account_lease in account_leases:
+                    await proxy._load_balancer.release_account_lease(account_lease)
+                if (
+                    not settled
+                    and not settlement.usage_settlement_transferred
+                    and api_key is not None
+                    and api_key_reservation is not None
+                ):
+                    release_coro = proxy._release_unsettled_stream_api_key_usage(
+                        api_key=api_key,
+                        api_key_reservation=api_key_reservation,
                         request_id=request_id,
                     )
-                else:
-                    await release_coro
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling():
+                        proxy._schedule_cancel_safe_cleanup(
+                            release_coro,
+                            action="release_stream_api_key_reservation",
+                            request_id=request_id,
+                        )
+                    else:
+                        await release_coro
+
+            if local_reservation is None:
+                await release_remaining()
+            elif account_leases or (not settled and not settlement.usage_settlement_transferred):
+                # A second cancellation while waiting on the balancer lock
+                # must not strand either the lease or the fallback release.
+                cancellation = await _await_cleanup_deferring_cancellation(release_remaining())
+                if cancellation is not None:
+                    raise cancellation

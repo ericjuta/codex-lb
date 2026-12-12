@@ -410,6 +410,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     OwnerForwardRelayFailure as OwnerForwardRelayFailure,
 )
 from app.modules.proxy.load_balancer import AccountLease
+from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.tool_call_dedupe import (
     mark_duplicate_tool_call_downstream_event,
     rewrite_parallel_tool_call_sse_line,
@@ -460,7 +461,7 @@ class _StreamingMixin(_StreamingEntrypointMixin, _StreamingRetryMixin):
         requested_service_tier = payload.service_tier
         service_tier = requested_service_tier
         actual_service_tier: str | None = None
-        reasoning_effort = payload.reasoning.effort if payload.reasoning else None
+        reasoning_effort = client_reasoning_effort_for_log(payload)
         session_id = _owner_lookup_session_id_from_headers(headers)
         start = time.monotonic()
         status = "success"

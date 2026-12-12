@@ -537,7 +537,8 @@ async def test_stream_responses_preserves_forwarded_effective_service_tier(monke
 
 
 @pytest.mark.asyncio
-async def test_stream_responses_does_not_release_forwarded_reservation_on_internal_bridge_error(monkeypatch):
+@pytest.mark.parametrize("adopted", [False, True])
+async def test_stream_responses_does_not_release_forwarded_reservation_on_internal_bridge_error(monkeypatch, adopted):
     request = Request(
         {
             "type": "http",
@@ -565,7 +566,8 @@ async def test_stream_responses_does_not_release_forwarded_reservation_on_intern
         return {}
 
     async def fake_stream_http_responses(*args, **kwargs):
-        del args, kwargs
+        if adopted:
+            assert kwargs["local_reservation"].take() is forwarded_reservation
         raise proxy_api_module.ProxyResponseError(
             503,
             openai_error("bridge_owner_unreachable", "owner unavailable", error_type="server_error"),
@@ -604,6 +606,7 @@ async def test_stream_responses_does_not_release_forwarded_reservation_on_intern
 
     assert response.status_code == 503
     release_reservation.assert_not_awaited()
+    assert response.headers.get("x-codex-bridge-reservation-declined") == (None if adopted else "1")
 
 
 def test_public_previous_response_not_found_error_is_masked_to_stream_incomplete():

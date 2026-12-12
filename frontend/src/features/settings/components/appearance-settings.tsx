@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { Switch } from "@/components/ui/switch";
 import { useAccountQuotaDisplayStore, type AccountQuotaDisplayPreference } from "@/hooks/use-account-quota-display";
-import { useDashboardPreferencesStore } from "@/hooks/use-dashboard-preferences";
+import { useDashboardPreferencesStore, type DashboardDisplayMode } from "@/hooks/use-dashboard-preferences";
 import { useThemeStore, type ThemePreference } from "@/hooks/use-theme";
 import { useTimeFormatStore, type TimeFormatPreference } from "@/hooks/use-time-format";
 import { cn } from "@/lib/utils";
@@ -17,6 +17,17 @@ const THEME_OPTIONS: { value: ThemePreference; labelKey: string; icon: typeof Su
 const TIME_FORMAT_OPTIONS: { value: TimeFormatPreference; labelKey: string }[] = [
   { value: "12h", labelKey: "settings.appearance.timeFormat.h12" },
   { value: "24h", labelKey: "settings.appearance.timeFormat.h24" },
+];
+
+const DASHBOARD_DISPLAY_MODE_OPTIONS: { value: DashboardDisplayMode; labelKey: string }[] = [
+  {
+    value: "weeklyPace",
+    labelKey: "settings.appearance.dashboardDisplay.weeklyPace",
+  },
+  {
+    value: "requestHeatmap",
+    labelKey: "settings.appearance.dashboardDisplay.requestHeatmap",
+  },
 ];
 
 const QUOTA_DISPLAY_OPTIONS: {
@@ -49,6 +60,8 @@ export function AppearanceSettings() {
   const setTimeFormat = useTimeFormatStore((s) => s.setTimeFormat);
   const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
   const setQuotaDisplay = useAccountQuotaDisplayStore((s) => s.setQuotaDisplay);
+  const dashboardDisplayMode = useDashboardPreferencesStore((s) => s.dashboardDisplayMode);
+  const setDashboardDisplayMode = useDashboardPreferencesStore((s) => s.setDashboardDisplayMode);
   const accountBurnrateEnabled = useDashboardPreferencesStore((s) => s.accountBurnrateEnabled);
   const setAccountBurnrateEnabled = useDashboardPreferencesStore((s) => s.setAccountBurnrateEnabled);
 
@@ -135,6 +148,33 @@ export function AppearanceSettings() {
                   className={cn(
                     "rounded-md px-3 py-1.5 text-left text-xs font-medium transition-colors duration-200",
                     quotaDisplay === value
+                      ? "bg-background text-foreground shadow-[var(--shadow-xs)]"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <span className="block">{t(labelKey)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-sm font-medium">{t("settings.appearance.dashboardDisplay.label")}</p>
+              <p className="text-xs text-muted-foreground">
+                {t("settings.appearance.dashboardDisplay.description")}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-border/50 bg-muted/40 p-0.5">
+              {DASHBOARD_DISPLAY_MODE_OPTIONS.map(({ value, labelKey }) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={dashboardDisplayMode === value}
+                  onClick={() => setDashboardDisplayMode(value)}
+                  className={cn(
+                    "rounded-md px-3 py-1.5 text-left text-xs font-medium transition-colors duration-200",
+                    dashboardDisplayMode === value
                       ? "bg-background text-foreground shadow-[var(--shadow-xs)]"
                       : "text-muted-foreground hover:text-foreground",
                   )}

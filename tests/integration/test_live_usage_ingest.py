@@ -186,17 +186,18 @@ async def test_live_ingestor_carries_credits_on_secondary_only_snapshots(db_setu
 
 
 @pytest.mark.asyncio
-async def test_live_ingestor_normalizes_monthly_only_snapshots(db_setup) -> None:
+@pytest.mark.parametrize("minutes,placeholder", [(43200, False), (43800, True)])
+async def test_live_ingestor_normalizes_monthly_only_snapshots(async_client, db_setup, minutes, placeholder) -> None:
     del db_setup
+    account = _make_account("acc_live_monthly", "live-monthly@example.com")
+    account.plan_type = "team"
     async with SessionLocal() as session:
-        await AccountsRepository(session).upsert(_make_account("acc_live_monthly", "live-monthly@example.com"))
+        await AccountsRepository(session).upsert(account)
 
     now_epoch = int(utcnow().timestamp())
-    # The monthly-only free-plan shape: a lone primary window with the
-    # monthly duration must land in the monthly slot like the poller does.
     snapshot = LiveRateLimitSnapshot(
-        primary=LiveUsageWindow(used_percent=42.0, window_minutes=43200, reset_at=now_epoch + 30 * 24 * 3600),
-        secondary=None,
+        primary=LiveUsageWindow(used_percent=42.0, window_minutes=minutes, reset_at=now_epoch + 30 * 24 * 3600),
+        secondary=LiveUsageWindow(used_percent=0, window_minutes=0, reset_at=None) if placeholder else None,
         credits_has=True,
         credits_unlimited=False,
         credits_balance=8.75,
@@ -215,6 +216,7 @@ async def test_live_ingestor_normalizes_monthly_only_snapshots(db_setup) -> None
                 await asyncio.sleep(0.05)
         async with SessionLocal() as session:
             primary = await UsageRepository(session).latest_entry_for_account("acc_live_monthly", window="primary")
+            secondary = await UsageRepository(session).latest_entry_for_account("acc_live_monthly", window="secondary")
     finally:
         await ingestor.stop()
 
@@ -222,6 +224,18 @@ async def test_live_ingestor_normalizes_monthly_only_snapshots(db_setup) -> None
     assert monthly.used_percent == pytest.approx(42.0)
     assert monthly.credits_has is True
     assert primary is None
+    assert secondary is None
+
+    response = await async_client.get("/api/accounts")
+    assert response.status_code == 200
+    summary = response.json()["accounts"][0]
+    assert summary["windowMinutesMonthly"] == minutes
+    assert summary["resetAtMonthly"] is not None
+    assert summary["usage"]["monthlyRemainingPercent"] == 58
+    assert summary["windowMinutesPrimary"] is None
+    assert summary["windowMinutesSecondary"] is None
+    assert summary["capacityCreditsMonthly"] is None
+    assert summary["remainingCreditsMonthly"] is None
 
 
 @pytest.mark.asyncio

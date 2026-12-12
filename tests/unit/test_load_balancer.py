@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -2105,14 +2105,15 @@ def test_state_from_account_clears_primary_window_minutes_for_weekly_only(monkey
     assert state.secondary_used_percent == 20.0
 
 
-def test_state_from_account_treats_monthly_usage_as_advisory_long_window_pressure(monkeypatch):
+@pytest.mark.parametrize("plan,capacity", [("free", 1134.0), ("team", 0.0)])
+def test_state_from_account_treats_monthly_usage_as_advisory_long_window_pressure(monkeypatch, plan, capacity):
     now = 1_700_000_000.0
     future_reset = int(now + 30 * 24 * 3600)
     monkeypatch.setattr("app.modules.proxy.load_balancer.time.time", lambda: now)
     monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
 
     state = _state_from_account(
-        account=_make_test_account(status=AccountStatus.ACTIVE, plan_type="free"),
+        account=_make_test_account(status=AccountStatus.ACTIVE, plan_type=plan),
         primary_entry=None,
         secondary_entry=_make_test_usage(
             window="monthly",
@@ -2128,7 +2129,7 @@ def test_state_from_account_treats_monthly_usage_as_advisory_long_window_pressur
     assert state.reset_at is None
     assert state.secondary_used_percent == 100.0
     assert state.secondary_reset_at == future_reset
-    assert state.capacity_credits == usage_core.capacity_for_plan("free", "monthly")
+    assert state.capacity_credits == capacity
 
 
 def test_state_from_account_ignores_stale_monthly_usage_after_upgrade(monkeypatch):
@@ -2174,6 +2175,37 @@ def test_state_from_account_ignores_stale_monthly_usage_after_upgrade(monkeypatc
     assert state.secondary_used_percent == 20.0
     assert state.secondary_reset_at == weekly_reset
     assert state.capacity_credits == usage_core.capacity_for_plan("plus", "secondary")
+
+
+@pytest.mark.parametrize(
+    "primary_minutes,delta,expected_primary,expected_long",
+    [
+        (300, -6, None, 5.0),
+        (43800, -6, None, 5.0),
+        (300, -5, 100.0, 5.0),
+        (300, 5, 100.0, 5.0),
+        (300, 6, 100.0, None),
+        (0, 6, 0.0, 5.0),
+    ],
+)
+def test_paid_monthly_routing_respects_sibling_margin(primary_minutes, delta, expected_primary, expected_long):
+    account = _make_test_account(plan_type="team")
+    monthly = _make_test_usage(window="monthly", window_minutes=43800, used_percent=5.0)
+    primary = _make_test_usage(
+        window="primary",
+        window_minutes=primary_minutes,
+        used_percent=100.0 if primary_minutes else 0.0,
+        recorded_at=monthly.recorded_at + timedelta(seconds=delta),
+    )
+    states, _ = _build_states(
+        accounts=[account],
+        latest_primary={account.id: primary},
+        latest_secondary={},
+        latest_monthly={account.id: monthly},
+        runtime={},
+    )
+    assert states[0].used_percent == expected_primary
+    assert states[0].secondary_used_percent == expected_long
 
 
 def test_state_from_account_ignores_zero_capacity_monthly_primary_window(monkeypatch):
@@ -4410,7 +4442,7 @@ def test_select_account_capacity_weighted_unknown_plan_uses_conservative_fallbac
     assert counts["plus"] > counts["unknown-plan"]
 
 
-@pytest.mark.parametrize("plan_type", ["pro", "prolite", "team", "business", "enterprise"])
+@pytest.mark.parametrize("plan_type", ["pro", "prolite", "promax", "team", "business", "enterprise"])
 def test_additional_quota_applies_to_quota_enforced_and_unmapped_plans(plan_type):
     assert _additional_quota_applies_to_plan(quota_key="codex_spark", plan_type=plan_type) is True
 
@@ -4456,6 +4488,37 @@ def test_select_account_capacity_weighted_education_alias_uses_edu_capacity():
 
     education_ratio = counts["education"] / n
     assert 0.45 <= education_ratio <= 0.55
+
+
+@pytest.mark.parametrize("routing_strategy", ["capacity_weighted", "relative_availability"])
+def test_select_account_promax_uses_pro_capacity_not_unknown_plan_fallback(routing_strategy):
+    random.seed(36)
+    n = 2000
+    promax = AccountState(
+        "promax",
+        AccountStatus.ACTIVE,
+        used_percent=0.0,
+        secondary_used_percent=0.0,
+        plan_type="promax",
+        capacity_credits=None,
+    )
+    pro = AccountState(
+        "pro",
+        AccountStatus.ACTIVE,
+        used_percent=0.0,
+        secondary_used_percent=0.0,
+        plan_type="pro",
+        capacity_credits=50400.0,
+    )
+
+    counts = {"promax": 0, "pro": 0}
+    for _ in range(n):
+        result = select_account([promax, pro], routing_strategy=routing_strategy)
+        assert result.account is not None
+        counts[result.account.account_id] += 1
+
+    promax_ratio = counts["promax"] / n
+    assert 0.45 <= promax_ratio <= 0.55
 
 
 def test_select_account_capacity_weighted_three_tiers_distribution_matches_capacity():

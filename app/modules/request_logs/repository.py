@@ -3,10 +3,11 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from typing import cast as typing_cast
 
 import anyio
-from sqlalchemy import Integer, String, and_, case, cast, func, literal_column, or_, select
+from sqlalchemy import Integer, String, and_, case, cast, func, literal, literal_column, or_, select, union_all
 from sqlalchemy import exc as sa_exc
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute
@@ -32,11 +33,13 @@ from app.modules.accounts.usage_time_rollup import (
     from_dimension,
 )
 from app.modules.accounts.usage_time_rollup_read import (
+    LabeledWindow,
     RawWindow,
     earliest_hourly_bucket_at,
     raw_windows_clause,
     read_errors_window,
     read_hourly_window,
+    sum_labeled_hourly_window,
 )
 
 
@@ -45,6 +48,9 @@ class _RequestLogFilters:
     conditions: list
     needs_related_search_joins: bool
 
+
+# Three binds per labeled window; stay below SQLite's legacy variable cap.
+_REQUEST_ACTIVITY_SQL_BATCH_SIZE = 100
 
 # The exact COUNT(*) behind the request-log listing's "X-Y of N" scans the
 # whole filtered set on PostgreSQL; the dashboard re-runs it on every 30s
@@ -84,6 +90,12 @@ class PreviousResponseOwnerRecord:
     account_id: str
     requested_at: datetime | None
     session_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestActivityDay:
+    date: str
+    requests: int
 
 
 class RequestLogsRepository:
@@ -275,6 +287,59 @@ class RequestLogsRepository:
 
     async def aggregate_activity_between(self, since: datetime, until: datetime) -> RequestActivityAggregate:
         return await self._aggregate_activity(since, until)
+
+    async def aggregate_request_activity(self, windows: list[LabeledWindow]) -> list[RequestActivityDay]:
+        """Count non-warmup requests by labeled local calendar day.
+
+        Folded hourly counts are reduced to one row per day in SQL.  The
+        separate raw query is restricted to the exact complements returned by
+        the watermark-aware folded read, so the rolling 180-day dashboard request
+        never materializes full-grain rollup or request-log rows.
+        """
+        counts: dict[str, int] = {}
+        raw_windows: list[tuple[str, RawWindow]] = []
+        for window_batch in batched(windows, _REQUEST_ACTIVITY_SQL_BATCH_SIZE):
+            folded_counts, batch_raw_windows = await sum_labeled_hourly_window(
+                self._session,
+                window_batch,
+                filters=(RequestUsageHourlyRollup.request_kind.not_in(WARMUP_REQUEST_KINDS),),
+            )
+            for label, count in folded_counts.items():
+                counts[label] = counts.get(label, 0) + count
+            raw_windows.extend(batch_raw_windows)
+
+        if raw_windows:
+            for raw_window_batch in batched(raw_windows, _REQUEST_ACTIVITY_SQL_BATCH_SIZE):
+                raw_window_rows = [
+                    select(
+                        literal(label).label("label"),
+                        literal(start).label("window_start"),
+                        literal(end).label("window_end"),
+                    )
+                    for label, (start, end) in raw_window_batch
+                ]
+                raw_windows_cte = (
+                    raw_window_rows[0] if len(raw_window_rows) == 1 else union_all(*raw_window_rows)
+                ).cte("activity_raw_windows")
+                statement = (
+                    select(raw_windows_cte.c.label, func.count(RequestLog.id).label("request_count"))
+                    .select_from(
+                        raw_windows_cte.join(
+                            RequestLog,
+                            and_(
+                                RequestLog.requested_at >= raw_windows_cte.c.window_start,
+                                RequestLog.requested_at < raw_windows_cte.c.window_end,
+                            ),
+                        )
+                    )
+                    .where(self._exclude_warmup_clause())
+                    .group_by(raw_windows_cte.c.label)
+                )
+                for row in (await self._session.execute(statement)).all():
+                    label = str(row.label)
+                    counts[label] = counts.get(label, 0) + int(row.request_count)
+
+        return [RequestActivityDay(date=label, requests=count) for label, count in sorted(counts.items()) if count > 0]
 
     async def _aggregate_activity(self, since: datetime, until: datetime | None) -> RequestActivityAggregate:
         rollup_rows, raw_windows = await read_hourly_window(

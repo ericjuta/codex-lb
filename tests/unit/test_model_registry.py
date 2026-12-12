@@ -22,6 +22,7 @@ EXPECTED_CORE_MODEL_PLANS = {
     "hc",
     "finserv",
     "quorum",
+    "self_serve_business_prolite",
     "self_serve_business_usage_based",
     "enterprise_cbp_usage_based",
 }
@@ -193,6 +194,18 @@ def test_prefers_websockets_uses_bootstrap_fallback_when_uninitialized():
     assert registry.prefers_websockets("gpt-5.1") is False
 
 
+def _service_tier_ids(model: UpstreamModel) -> list[str]:
+    tiers = model.raw["service_tiers"]
+    assert isinstance(tiers, list)
+    ids: list[str] = []
+    for tier in tiers:
+        assert isinstance(tier, dict)
+        tier_id = tier["id"]
+        assert isinstance(tier_id, str)
+        ids.append(tier_id)
+    return ids
+
+
 def test_bootstrap_gpt_6_2_models_match_live_catalog_capture():
     registry = ModelRegistry(ttl_seconds=60.0)
     models = registry.get_models_with_fallback()
@@ -207,7 +220,7 @@ def test_bootstrap_gpt_6_2_models_match_live_catalog_capture():
     assert sol.context_window == 500_000
     assert sol.priority == 1
     assert sol.input_modalities == ("text", "image", "audio")
-    assert [tier["id"] for tier in sol.raw["service_tiers"]] == ["priority", "ultrafast"]
+    assert _service_tier_ids(sol) == ["priority", "ultrafast"]
     assert sol.raw["additional_speed_tiers"] == ["fast", "ultrafast"]
 
     astra = models["gpt-6.2-astra"]
@@ -215,7 +228,7 @@ def test_bootstrap_gpt_6_2_models_match_live_catalog_capture():
     assert astra.context_window == 272_000
     assert astra.priority == 2
     assert astra.input_modalities == ("text", "image")
-    assert [tier["id"] for tier in astra.raw["service_tiers"]] == ["priority"]
+    assert _service_tier_ids(astra) == ["priority"]
 
     for model in (sol, astra):
         assert model.default_reasoning_level == "low"
@@ -237,7 +250,7 @@ def test_bootstrap_astra_63_matches_codex_catalog():
     assert astra.input_modalities == ("text", "image", "audio")
     assert astra.available_in_plans == models["gpt-6.2-astra"].available_in_plans
     assert astra.prefer_websockets is True
-    assert [tier["id"] for tier in astra.raw["service_tiers"]] == ["priority"]
+    assert _service_tier_ids(astra) == ["priority"]
 
 
 def test_bootstrap_models_include_representative_upstream_metadata():
@@ -374,7 +387,11 @@ def test_bootstrap_models_include_representative_upstream_metadata():
         model = models[slug]
         assert model.context_window == 372_000
         assert model.raw["max_context_window"] == 372_000
-        assert model.available_in_plans == EXPECTED_CORE_MODEL_PLANS | {"free", "free_workspace", "k12"}
+        assert model.available_in_plans == (EXPECTED_CORE_MODEL_PLANS - {"self_serve_business_prolite"}) | {
+            "free",
+            "free_workspace",
+            "k12",
+        }
 
     gpt54 = models["gpt-5.4"]
     assert gpt54.minimal_client_version == "0.98.0"

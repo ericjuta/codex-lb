@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -46,6 +47,7 @@ from app.core.metrics.prometheus import (
     account_lease_acquired_total,
     account_lease_released_total,
     account_lease_stale_reclaimed_total,
+    accounts_total,
     drain_transitions_total,
     sticky_selection_total,
 )
@@ -54,7 +56,8 @@ from app.core.plan_types import account_plan_matches_allowed, normalize_account_
 from app.core.resilience.circuit_breaker import are_all_account_circuit_breakers_open
 from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
-from app.core.usage.quota import apply_usage_quota
+from app.core.usage import select_long_window_entry as _select_long_window_entry
+from app.core.usage.quota import apply_usage_quota, has_usable_credits
 from app.core.utils.time import utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
 from app.modules.proxy.account_cache import get_account_selection_cache, mark_account_routing_unavailable
@@ -73,11 +76,6 @@ if TYPE_CHECKING:
     from app.modules.proxy.sticky_repository import StickySessionsRepository
 
 logger = logging.getLogger(__name__)
-
-# Rows written by the same upstream fetch land within milliseconds of each
-# other; a sibling row only proves a *later* fetch (one that no longer
-# reported the stale window) when it is newer by more than this margin.
-_SIBLING_FETCH_MARGIN_SECONDS = 5.0
 
 _UsageWindowEntry = UsageHistory | AdditionalUsageHistory
 
@@ -904,6 +902,11 @@ class LoadBalancer:
 
         async with self._repo_factory() as repos:
             all_accounts = await repos.accounts.list_accounts()
+            # Publish the entire snapshot, never just the caller's allowed accounts.
+            if PROMETHEUS_AVAILABLE and accounts_total is not None:
+                counts = Counter(account.status for account in all_accounts)
+                for status in AccountStatus:
+                    accounts_total.labels(status=status.value).set(counts[status])
             quota_planner_repo = getattr(repos, "quota_planner", None)
             get_quota_planner_settings = getattr(quota_planner_repo, "get_settings", None)
             if callable(get_quota_planner_settings):
@@ -1957,6 +1960,7 @@ def _build_states(
         if account.id not in ignore_standard_quota_account_ids:
             secondary_entry = _select_long_window_entry(
                 account=account,
+                primary_entry=latest_primary.get(account.id),
                 monthly_entry=latest_monthly.get(account.id),
                 secondary_entry=secondary_entry,
             )
@@ -2179,6 +2183,7 @@ def _state_from_account(
     runtime: RuntimeState,
 ) -> AccountState:
     routing_policy = _normalize_account_routing_policy(getattr(account, "routing_policy", None))
+    primary_entry = usage_core.current_primary_usage(primary_entry, secondary_entry)
     primary_used = primary_entry.used_percent if primary_entry else None
     primary_reset = primary_entry.reset_at if primary_entry else None
     primary_window_minutes = primary_entry.window_minutes if primary_entry else None
@@ -2186,6 +2191,7 @@ def _state_from_account(
     if (
         effective_secondary_entry is not None
         and effective_secondary_entry.window == "monthly"
+        and effective_secondary_entry.used_percent is None
         and usage_core.capacity_for_plan(account.plan_type, "monthly") is None
     ):
         effective_secondary_entry = None
@@ -2194,7 +2200,12 @@ def _state_from_account(
     # Weekly-only accounts may not emit a dedicated secondary row; treat the
     # weekly primary row as quota-window input for balancer decisions. When
     # both rows exist, prefer the newer weekly snapshot.
-    if primary_row is not None and usage_core.should_use_weekly_primary(primary_row, secondary_row):
+    monthly_only = effective_secondary_entry is not None and effective_secondary_entry.window == "monthly"
+    if (
+        not monthly_only
+        and primary_row is not None
+        and usage_core.should_use_weekly_primary(primary_row, secondary_row)
+    ):
         effective_secondary_entry = primary_entry
         primary_used = None
         primary_reset = None
@@ -2203,7 +2214,7 @@ def _state_from_account(
     secondary_used = effective_secondary_entry.used_percent if effective_secondary_entry else None
     secondary_reset = effective_secondary_entry.reset_at if effective_secondary_entry else None
     credits_has, credits_unlimited, credits_balance = _extract_credit_status(
-        primary_entry,
+        None if monthly_only else primary_entry,
         effective_secondary_entry,
         secondary_entry,
     )
@@ -2232,8 +2243,7 @@ def _state_from_account(
         and primary_entry is not None
         and effective_secondary_entry is not None
         and effective_secondary_entry is not primary_entry
-        and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > _SIBLING_FETCH_MARGIN_SECONDS
+        and usage_core.is_later_usage_fetch(effective_secondary_entry.recorded_at, primary_entry.recorded_at)
     ):
         primary_window_minutes = None
     if secondary_used is not None and secondary_reset is not None and secondary_reset <= now_epoch:
@@ -2479,6 +2489,20 @@ def _state_from_account(
         credits_balance=credits_balance,
         infer_status_from_usage=False,
     )
+    # Quota pressure is advisory for active accounts, but an exhausted monthly
+    # snapshot cannot prove recovery, even alongside a same-fetch primary.
+    if (
+        monthly_only
+        and status == AccountStatus.ACTIVE
+        and status_seed in (AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        and secondary_used is not None
+        and secondary_used >= 100.0
+        and not has_usable_credits(
+            credits_has=credits_has, credits_unlimited=credits_unlimited, credits_balance=credits_balance
+        )
+    ):
+        status = status_seed
+        reset_at = persisted_reset_at or runtime_reset_at
     if status == AccountStatus.ACTIVE and (
         persisted_rate_limit_without_evidence or (resetless_rate_limit_without_evidence and primary_used is None)
     ):
@@ -2547,9 +2571,7 @@ def _state_from_account(
         settings, "proxy_account_inflight_penalty_pct", 2.5
     )
     leased_token_pressure_pct = 0.0
-    long_window_key = "secondary"
-    if effective_secondary_entry is not None and effective_secondary_entry.window == "monthly":
-        long_window_key = "monthly"
+    long_window_key = "monthly" if monthly_only else "secondary"
     capacity_credits = usage_core.capacity_for_plan(account.plan_type, long_window_key) or 0.0
     if capacity_credits > 0.0 and runtime.leased_tokens > 0:
         lease_token_weight = getattr(settings, "proxy_account_lease_token_weight", 1.0)
@@ -2655,17 +2677,6 @@ def background_recovery_state_from_account(
     return state
 
 
-def _select_long_window_entry(
-    *,
-    account: Account,
-    monthly_entry: UsageHistory | None,
-    secondary_entry: UsageHistory | AdditionalUsageHistory | None,
-) -> UsageHistory | AdditionalUsageHistory | None:
-    if monthly_entry is not None and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None:
-        return monthly_entry
-    return secondary_entry
-
-
 def _rate_limited_freshness_entry(
     *,
     account: Account,
@@ -2675,7 +2686,10 @@ def _rate_limited_freshness_entry(
     if (
         long_window_entry is not None
         and long_window_entry.window == "monthly"
-        and usage_core.capacity_for_plan(account.plan_type, "monthly") is not None
+        and (
+            long_window_entry.used_percent is not None
+            or usage_core.capacity_for_plan(account.plan_type, "monthly") is not None
+        )
     ):
         return long_window_entry
     if primary_entry is None:

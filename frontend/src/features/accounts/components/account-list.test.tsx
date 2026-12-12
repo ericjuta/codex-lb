@@ -3,10 +3,20 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AccountList } from "@/features/accounts/components/account-list";
+import { AccountList as AccountListView, type AccountListProps } from "@/features/accounts/components/account-list";
+import { useAccountList } from "@/features/accounts/hooks/use-account-list";
+import type { AccountSummary } from "@/features/accounts/schemas";
 import { DEFAULT_ACCOUNT_SORT_MODE, type AccountSortMode } from "@/features/accounts/sorting";
 import { createAccountSummary } from "@/test/mocks/factories";
 import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
+
+function AccountList({ accounts, sortMode, ...props }: Omit<AccountListProps, "list"> & {
+  accounts: AccountSummary[];
+  sortMode?: AccountSortMode;
+}) {
+  const list = useAccountList(accounts, sortMode);
+  return <AccountListView list={list} {...props} />;
+}
 
 describe("AccountList", () => {
   beforeEach(() => {

@@ -157,6 +157,11 @@ class UpstreamWebSocketTransportError(RuntimeError):
         self.error_code = error_code
 
 
+def is_upstream_message_too_big_close_code(close_code: int | None) -> bool:
+    """Only an explicit RFC 6455 close code signals a size rejection."""
+    return close_code == 1009
+
+
 def _websocket_transport_error_code(exc: BaseException, *, uses_proxy: bool) -> str:
     return process_network_error_code(
         exc,

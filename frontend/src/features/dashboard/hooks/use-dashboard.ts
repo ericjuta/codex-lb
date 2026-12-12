@@ -1,6 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
 
-import { getDashboardOverview, getDashboardProjections } from "@/features/dashboard/api";
+import {
+  getDashboardOverview,
+  getDashboardProjections,
+  getDashboardRequestActivity,
+} from "@/features/dashboard/api";
+import { getBrowserReportsTimeZone } from "@/features/reports/date";
 import {
   DEFAULT_OVERVIEW_TIMEFRAME,
   type OverviewTimeframe,
@@ -22,6 +27,20 @@ export function useDashboardProjections(enabled = true) {
     queryFn: getDashboardProjections,
     enabled,
     refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+  });
+}
+
+export function useDashboardRequestActivity(
+  enabled = false,
+  timeZone = getBrowserReportsTimeZone() ?? "UTC",
+) {
+  return useQuery({
+    queryKey: ["dashboard", "request-activity", timeZone],
+    queryFn: () => getDashboardRequestActivity({ timezone: timeZone }),
+    enabled,
+    refetchInterval: 60_000,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   });

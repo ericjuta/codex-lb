@@ -3,8 +3,8 @@ from __future__ import annotations
 from datetime import timedelta
 
 from app.core import usage as usage_core
-from app.core.usage.types import UsageWindowRow
 from app.core.utils.time import utcnow
+from app.db.models import Account
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.builders import (
@@ -14,7 +14,7 @@ from app.modules.usage.builders import (
     build_usage_summary_response,
     build_usage_window_response,
 )
-from app.modules.usage.mappers import usage_history_to_window_row
+from app.modules.usage.mappers import CurrentUsage, select_current_usage, usage_history_to_window_row
 from app.modules.usage.repository import UsageRepository
 from app.modules.usage.schemas import (
     UsageHistoryResponse,
@@ -38,14 +38,8 @@ class UsageService:
         now = utcnow()
         accounts = await self._accounts_repo.list_accounts()
 
-        primary_rows_raw = await self._latest_usage_rows("primary")
-        secondary_rows_raw = await self._latest_usage_rows("secondary")
-        monthly_rows_raw = await self._latest_usage_rows("monthly")
-        primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
-            primary_rows_raw,
-            secondary_rows_raw,
-        )
-
+        current = await self._current_usage(accounts)
+        primary_rows, secondary_rows = current.ordinary_rows()
         secondary_minutes = usage_core.resolve_window_minutes("secondary", secondary_rows)
         # Aggregate the window in SQL instead of hydrating every RequestLog
         # ORM row (a 7-day secondary window is easily 10^5+ full rows).
@@ -58,7 +52,7 @@ class UsageService:
             accounts=accounts,
             primary_rows=primary_rows,
             secondary_rows=secondary_rows,
-            monthly_rows=monthly_rows_raw,
+            monthly_rows=[usage_history_to_window_row(entry) for entry in current.monthly.values()],
             logs_secondary=[],
             metrics_override=build_usage_metrics_from_aggregate(logs_aggregate),
             cost_override=build_usage_cost_from_aggregate(logs_aggregate),
@@ -82,12 +76,8 @@ class UsageService:
         if window_key not in {"primary", "secondary"}:
             raise ValueError("window must be 'primary' or 'secondary'")
         accounts = await self._accounts_repo.list_accounts()
-        primary_rows_raw = await self._latest_usage_rows("primary")
-        secondary_rows_raw = await self._latest_usage_rows("secondary")
-        primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(
-            primary_rows_raw,
-            secondary_rows_raw,
-        )
+        current = await self._current_usage(accounts)
+        primary_rows, secondary_rows = current.ordinary_rows()
         usage_rows = primary_rows if window_key == "primary" else secondary_rows
         window_minutes = usage_core.resolve_window_minutes(window_key, usage_rows)
         return build_usage_window_response(
@@ -97,6 +87,10 @@ class UsageService:
             accounts=accounts,
         )
 
-    async def _latest_usage_rows(self, window: str) -> list[UsageWindowRow]:
-        latest = await self._usage_repo.latest_by_account(window=window)
-        return [usage_history_to_window_row(entry) for entry in latest.values()]
+    async def _current_usage(self, accounts: list[Account]) -> CurrentUsage:
+        return select_current_usage(
+            accounts,
+            await self._usage_repo.latest_by_account(window="primary"),
+            await self._usage_repo.latest_by_account(window="secondary"),
+            await self._usage_repo.latest_by_account(window="monthly"),
+        )
