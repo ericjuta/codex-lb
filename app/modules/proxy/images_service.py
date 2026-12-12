@@ -510,30 +510,24 @@ def images_response_from_responses(response: Mapping[str, JsonValue]) -> V1Image
 
 
 def _stash_image_usage_tokens(captured: dict[str, object], usage: V1ImageUsage) -> None:
-    """Persist the ``tool_usage.image_gen`` token counts on ``captured``
-    so the route handler can post-hoc record them against the API key.
-
-    Stored under explicit ``image_input_tokens`` / ``image_output_tokens``
-    / ``image_cached_input_tokens`` keys (alongside the existing
-    ``response_id``) so the route handler does not have to re-parse the
-    SSE stream or know the V1ImageUsage shape. Cached tokens are pulled
-    from ``input_tokens_details.cached_tokens`` when upstream reports
-    them so cached requests are not billed as fully uncached input.
-    """
+    """Keep reported image usage for reservation settlement and log pricing."""
     if usage.input_tokens is not None:
         captured["image_input_tokens"] = int(usage.input_tokens)
     if usage.output_tokens is not None:
         captured["image_output_tokens"] = int(usage.output_tokens)
-    cached = _extract_cached_input_tokens(usage)
+    cached = _extract_input_detail(usage, "cached_tokens")
     if cached is not None:
         captured["image_cached_input_tokens"] = cached
+    writes = _extract_input_detail(usage, "cache_write_tokens")
+    if writes is not None:
+        captured["image_cache_write_input_tokens"] = writes
 
 
-def _extract_cached_input_tokens(usage: V1ImageUsage) -> int | None:
+def _extract_input_detail(usage: V1ImageUsage, key: str) -> int | None:
     details = usage.input_tokens_details
     if not isinstance(details, Mapping):
         return None
-    raw = details.get("cached_tokens")
+    raw = details.get(key)
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):

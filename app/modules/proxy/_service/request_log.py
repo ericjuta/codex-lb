@@ -113,7 +113,16 @@ def _normalize_session_id(session_id: str | None) -> str | None:
 
 
 class _RequestLogMixin:
-    async def rewrite_request_log_model(self, request_id: str, model: str) -> None:
+    async def rewrite_request_log_model(
+        self,
+        request_id: str,
+        model: str,
+        *,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
+    ) -> None:
         """Override the ``model`` field on any ``request_logs`` row that
         matches ``request_id``.
 
@@ -140,7 +149,14 @@ class _RequestLogMixin:
                     if delay > 0:
                         await asyncio.sleep(delay)
                     async with proxy._repo_factory() as repos:
-                        rowcount = await repos.request_logs.update_model_for_request(request_id, model)
+                        rowcount = await repos.request_logs.update_model_for_request(
+                            request_id,
+                            model,
+                            input_tokens=input_tokens,
+                            output_tokens=output_tokens,
+                            cached_input_tokens=cached_input_tokens,
+                            cache_write_input_tokens=cache_write_input_tokens,
+                        )
                     if rowcount:
                         break
                 if not rowcount:
@@ -183,6 +199,7 @@ class _RequestLogMixin:
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_effort: str | None = None,
         transport: str | None = None,
         upstream_transport: str | None = None,
@@ -252,6 +269,7 @@ class _RequestLogMixin:
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
                 reasoning_tokens=reasoning_tokens,
+                cache_write_input_tokens=cache_write_input_tokens,
                 reasoning_effort=reasoning_effort,
                 transport=transport,
                 upstream_transport=upstream_transport,
@@ -422,6 +440,7 @@ class _RequestLogMixin:
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_effort: str | None = None,
         transport: str | None = None,
         upstream_transport: str | None = None,
@@ -459,6 +478,7 @@ class _RequestLogMixin:
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens,
                     reasoning_tokens=reasoning_tokens,
+                    cache_write_input_tokens=cache_write_input_tokens,
                     reasoning_effort=reasoning_effort,
                     transport=transport,
                     upstream_transport=upstream_transport,

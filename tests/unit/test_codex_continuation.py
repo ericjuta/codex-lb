@@ -137,7 +137,11 @@ def _completed(
     input_tokens: int,
     output_tokens: int,
     reasoning_tokens: int,
+    cache_write_tokens: int | None = None,
 ) -> dict[str, JsonValue]:
+    details: JsonObject = {"cached_tokens": 25}
+    if cache_write_tokens is not None:
+        details["cache_write_tokens"] = cache_write_tokens
     return {
         "type": "response.completed",
         "response": {
@@ -148,7 +152,7 @@ def _completed(
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "total_tokens": input_tokens + output_tokens,
-                "input_tokens_details": {"cached_tokens": 25},
+                "input_tokens_details": details,
                 "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
             },
         },
@@ -195,11 +199,15 @@ async def test_fold_responses_stream_continues_truncated_round_and_reuses_payloa
     created_response["metadata"] = {"user_label": "visible"}
     if created_tier is not None:
         created_response["service_tier"] = created_tier
-    first_terminal = _completed("resp_visible", input_tokens=100, output_tokens=600, reasoning_tokens=516)
+    first_terminal = _completed(
+        "resp_visible", input_tokens=100, output_tokens=600, reasoning_tokens=516, cache_write_tokens=7
+    )
     cast(dict[str, JsonValue], first_terminal["response"])["service_tier"] = "priority"
     hidden_created = _created("resp_hidden")
     cast(dict[str, JsonValue], hidden_created["response"])["service_tier"] = "flex"
-    hidden_terminal = _completed("resp_hidden", input_tokens=120, output_tokens=20, reasoning_tokens=10)
+    hidden_terminal = _completed(
+        "resp_hidden", input_tokens=120, output_tokens=20, reasoning_tokens=10, cache_write_tokens=11
+    )
     if terminal_tier is not None:
         cast(dict[str, JsonValue], hidden_terminal["response"])["service_tier"] = terminal_tier
     round_events = [
@@ -336,10 +344,11 @@ async def test_fold_responses_stream_continues_truncated_round_and_reuses_payloa
         "input_tokens": 220,
         "output_tokens": 620,
         "total_tokens": 840,
-        "input_tokens_details": {"cached_tokens": 50},
+        "input_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 18},
         "output_tokens_details": {"reasoning_tokens": 526},
     }
     usage = cast(dict[str, JsonValue], response["usage"])
+    assert usage["input_tokens_details"] == {"cached_tokens": 25, "cache_write_tokens": 7}
     assert usage["input_tokens"] == 100
     assert usage["output_tokens"] == 536
     assert usage["total_tokens"] == 636

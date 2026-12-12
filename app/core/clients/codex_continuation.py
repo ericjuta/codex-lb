@@ -574,6 +574,17 @@ def _int_value(value: Any) -> int:
     return 0
 
 
+def _input_token_details(usage: dict[str, Any]) -> dict[str, int]:
+    details = usage.get("input_tokens_details")
+    if not isinstance(details, dict):
+        return {}
+    return {
+        key: value
+        for key in ("cached_tokens", "cache_write_tokens")
+        if isinstance(value := details.get(key), int) and not isinstance(value, bool)
+    }
+
+
 def _sum_usage(accumulator: dict[str, Any], usage: dict[str, Any] | None) -> None:
     if not usage:
         return
@@ -581,11 +592,10 @@ def _sum_usage(accumulator: dict[str, Any], usage: dict[str, Any] | None) -> Non
         value = usage.get(key)
         if isinstance(value, int) and not isinstance(value, bool):
             accumulator[key] = _int_value(accumulator.get(key)) + value
-    input_details = usage.get("input_tokens_details")
-    if isinstance(input_details, dict) and isinstance(input_details.get("cached_tokens"), int):
+    for key, count in _input_token_details(usage).items():
         details = accumulator.setdefault("input_tokens_details", {})
         if isinstance(details, dict):
-            details["cached_tokens"] = _int_value(details.get("cached_tokens")) + input_details["cached_tokens"]
+            details[key] = _int_value(details.get(key)) + count
     output_details = usage.get("output_tokens_details")
     if isinstance(output_details, dict) and isinstance(output_details.get("reasoning_tokens"), int):
         details = accumulator.setdefault("output_tokens_details", {})
@@ -671,10 +681,6 @@ def _agent_usage(
     first = first or {}
     total = total or {}
     input_tokens = _int_value(first.get("input_tokens"))
-    cached_tokens = None
-    input_details = first.get("input_tokens_details")
-    if isinstance(input_details, dict) and isinstance(input_details.get("cached_tokens"), int):
-        cached_tokens = input_details["cached_tokens"]
     output_details = total.get("output_tokens_details")
     reasoning = (
         output_details.get("reasoning_tokens")
@@ -698,8 +704,8 @@ def _agent_usage(
         "total_tokens": input_tokens + output_tokens,
         "output_tokens_details": {"reasoning_tokens": reasoning},
     }
-    if cached_tokens is not None:
-        usage["input_tokens_details"] = {"cached_tokens": cached_tokens}
+    if input_details := _input_token_details(first):
+        usage["input_tokens_details"] = input_details
     return usage
 
 

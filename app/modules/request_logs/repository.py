@@ -545,6 +545,7 @@ class RequestLogsRepository:
         error_message: str | None = None,
         requested_at: datetime | None = None,
         cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         reasoning_tokens: int | None = None,
         reasoning_effort: str | None = None,
         service_tier: str | None = None,
@@ -609,6 +610,7 @@ class RequestLogsRepository:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens,
+                    cache_write_input_tokens=cache_write_input_tokens,
                     reasoning_tokens=reasoning_tokens,
                     cost_usd=None,
                     reasoning_effort=reasoning_effort,
@@ -661,7 +663,16 @@ class RequestLogsRepository:
                 serialize_writes=False,
             )
 
-    async def update_model_for_request(self, request_id: str, model: str) -> int:
+    async def update_model_for_request(
+        self,
+        request_id: str,
+        model: str,
+        *,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
+    ) -> int:
         """Override the ``model`` field of any logs matching ``request_id``.
 
         Used by route handlers that translate a public request shape (e.g.
@@ -724,6 +735,15 @@ class RequestLogsRepository:
                         return 0
                     for log in logs:
                         log.model = model
+                        # Image tool totals and details belong to the same usage record.
+                        if input_tokens is not None:
+                            log.input_tokens = input_tokens
+                        if input_tokens is not None or cached_input_tokens is not None:
+                            log.cached_input_tokens = cached_input_tokens
+                        if input_tokens is not None or cache_write_input_tokens is not None:
+                            log.cache_write_input_tokens = cache_write_input_tokens
+                        if output_tokens is not None:
+                            log.output_tokens = output_tokens
                         log.cost_usd = calculated_cost_from_log(typing_cast(RequestLogLike, log))
                     await self._session.commit()
                 except sa_exc.ResourceClosedError:

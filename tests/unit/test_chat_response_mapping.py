@@ -303,13 +303,16 @@ async def test_stream_chat_chunks_include_usage_chunk():
 
 
 @pytest.mark.asyncio
-async def test_stream_chat_chunks_include_usage_chunk_supports_details():
+@pytest.mark.parametrize(
+    "details", [{"cached_tokens": 1}, {"cache_write_tokens": 0}, {"cached_tokens": 1, "cache_write_tokens": 1}]
+)
+async def test_stream_chat_chunks_include_usage_chunk_supports_details(details):
     lines = [
         'data: {"type":"response.output_text.delta","delta":"hi"}\n\n',
         (
             'data: {"type":"response.completed","response":{"id":"r1","usage":'
             '{"input_tokens":2,"output_tokens":3,"total_tokens":5,'
-            '"input_tokens_details":{"cached_tokens":1},'
+            f'"input_tokens_details":{json.dumps(details)},'
             '"output_tokens_details":{"reasoning_tokens":2}}}}\n\n'
         ),
     ]
@@ -326,7 +329,8 @@ async def test_stream_chat_chunks_include_usage_chunk_supports_details():
 
     usage = chunks[-1]["usage"]
     assert usage["total_tokens"] == 5
-    assert usage["prompt_tokens_details"]["cached_tokens"] == 1
+    assert usage["prompt_tokens"] == 2
+    assert usage["prompt_tokens_details"] == details
     assert usage["completion_tokens_details"]["reasoning_tokens"] == 2
 
 

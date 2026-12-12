@@ -763,7 +763,12 @@ def test_backend_responses_websocket_proxies_upstream_and_persists_log(
                         "object": "response",
                         "status": "completed",
                         "service_tier": "fast",
-                        "usage": {"input_tokens": 3, "output_tokens": 5, "total_tokens": 8},
+                        "usage": {
+                            "input_tokens": 3,
+                            "output_tokens": 5,
+                            "total_tokens": 8,
+                            "input_tokens_details": {"cached_tokens": 1, "cache_write_tokens": 2},
+                        },
                     },
                 },
                 separators=(",", ":"),
@@ -927,6 +932,8 @@ def test_backend_responses_websocket_proxies_upstream_and_persists_log(
     assert log["status"] == "success"
     assert log["input_tokens"] == 3
     assert log["output_tokens"] == 5
+    assert log["cached_input_tokens"] == 1
+    assert log["cache_write_input_tokens"] == 2
 
 
 def test_backend_responses_websocket_forwards_client_tools_byte_identical(app_instance, monkeypatch):

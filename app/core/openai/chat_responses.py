@@ -96,6 +96,7 @@ class ChatPromptTokensDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
 
 
 class ChatCompletionTokensDetails(BaseModel):
@@ -538,9 +539,12 @@ def _map_usage(usage: ResponseUsage | None) -> ChatCompletionUsage | None:
     if prompt_tokens is None and completion_tokens is None and total_tokens is None:
         return None
     prompt_details = None
-    cached_tokens = usage.input_tokens_details.cached_tokens if usage.input_tokens_details else None
-    if cached_tokens is not None:
-        prompt_details = ChatPromptTokensDetails(cached_tokens=cached_tokens)
+    details = usage.input_tokens_details
+    if details and (details.cached_tokens is not None or details.cache_write_tokens is not None):
+        prompt_details = ChatPromptTokensDetails(
+            cached_tokens=details.cached_tokens,
+            cache_write_tokens=details.cache_write_tokens,
+        )
 
     completion_details = None
     reasoning_tokens = usage.output_tokens_details.reasoning_tokens if usage.output_tokens_details else None

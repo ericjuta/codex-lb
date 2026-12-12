@@ -15,7 +15,7 @@ from app.core.auth.api_key_cache import get_api_key_cache
 from app.core.cache.invalidation import NAMESPACE_API_KEY, get_cache_invalidation_poller
 from app.core.usage.pricing import (
     UsageTokens,
-    calculate_cost_from_usage,
+    calculate_cost_microdollars_from_usage,
     get_pricing_for_model,
 )
 from app.core.usage.types import UsageWindowRow
@@ -175,6 +175,7 @@ class ApiKeysRepositoryProtocol(Protocol):
         output_tokens: int | None,
         cached_input_tokens: int | None,
         cost_microdollars: int | None,
+        cache_write_input_tokens: int | None = None,
     ) -> None: ...
 
     async def touch_usage_reservation(self, reservation_id: str) -> bool: ...
@@ -822,6 +823,7 @@ class ApiKeysService:
         input_tokens: int,
         output_tokens: int,
         cached_input_tokens: int = 0,
+        cache_write_input_tokens: int | None = None,
         service_tier: str | None = None,
     ) -> None:
         await self._settle_usage_reservation(
@@ -830,6 +832,7 @@ class ApiKeysService:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=cached_input_tokens,
+            cache_write_input_tokens=cache_write_input_tokens,
             service_tier=service_tier,
             status="finalized",
         )
@@ -842,6 +845,7 @@ class ApiKeysService:
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         cached_input_tokens: int | None = None,
+        cache_write_input_tokens: int | None = None,
         service_tier: str | None = None,
     ) -> None:
         await self._settle_usage_reservation(
@@ -850,6 +854,7 @@ class ApiKeysService:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cached_input_tokens=cached_input_tokens,
+            cache_write_input_tokens=cache_write_input_tokens,
             service_tier=service_tier,
             status="failed",
         )
@@ -862,6 +867,7 @@ class ApiKeysService:
         input_tokens: int | None,
         output_tokens: int | None,
         cached_input_tokens: int | None,
+        cache_write_input_tokens: int | None,
         service_tier: str | None,
         status: str,
     ) -> None:
@@ -889,6 +895,7 @@ class ApiKeysService:
                     effective_output_tokens,
                     effective_cached_input_tokens,
                     service_tier,
+                    cache_write_input_tokens=cache_write_input_tokens or 0,
                 )
 
                 for item in reservation.items:
@@ -917,6 +924,7 @@ class ApiKeysService:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cached_input_tokens=cached_input_tokens,
+                    cache_write_input_tokens=cache_write_input_tokens,
                     cost_microdollars=cost_microdollars,
                 )
                 await self._repository.update_last_used(reservation.api_key_id, commit=False)
@@ -1004,6 +1012,7 @@ class ApiKeysService:
         output_tokens: int,
         cached_input_tokens: int = 0,
         service_tier: str | None = None,
+        cache_write_input_tokens: int = 0,
     ) -> None:
         cost_microdollars = _calculate_cost_microdollars(
             model,
@@ -1011,6 +1020,7 @@ class ApiKeysService:
             output_tokens,
             cached_input_tokens,
             service_tier,
+            cache_write_input_tokens=cache_write_input_tokens,
         )
         await self._repository.increment_limit_usage(
             key_id,
@@ -1720,6 +1730,8 @@ def _calculate_cost_microdollars(
     output_tokens: int,
     cached_input_tokens: int,
     service_tier: str | None = None,
+    *,
+    cache_write_input_tokens: int = 0,
 ) -> int:
     resolved = get_pricing_for_model(model)
     if resolved is None:
@@ -1729,11 +1741,9 @@ def _calculate_cost_microdollars(
         input_tokens=float(input_tokens),
         output_tokens=float(output_tokens),
         cached_input_tokens=float(cached_input_tokens),
+        cache_write_input_tokens=float(cache_write_input_tokens),
     )
-    cost_usd = calculate_cost_from_usage(usage, price, service_tier=service_tier)
-    if cost_usd is None:
-        return 0
-    return int(cost_usd * 1_000_000)
+    return calculate_cost_microdollars_from_usage(usage, price, service_tier=service_tier) or 0
 
 
 def _build_api_key_trends(

@@ -10564,7 +10564,7 @@ async def test_stream_once_accounts_codex_continuation_billed_usage(monkeypatch)
                     "input_tokens": 220,
                     "output_tokens": 620,
                     "total_tokens": 840,
-                    "input_tokens_details": {"cached_tokens": 50},
+                    "input_tokens_details": {"cached_tokens": 50, "cache_write_tokens": 40},
                     "output_tokens_details": {"reasoning_tokens": 526},
                 }
             },
@@ -10615,9 +10615,11 @@ async def test_stream_once_accounts_codex_continuation_billed_usage(monkeypatch)
     assert settlement.input_tokens == 220
     assert settlement.output_tokens == 620
     assert settlement.cached_input_tokens == 50
+    assert settlement.cache_write_input_tokens == 40
     assert request_logs.calls[0]["input_tokens"] == 220
     assert request_logs.calls[0]["output_tokens"] == 620
     assert request_logs.calls[0]["cached_input_tokens"] == 50
+    assert request_logs.calls[0]["cache_write_input_tokens"] == 40
     assert request_logs.calls[0]["reasoning_tokens"] == 526
 
 
@@ -26514,6 +26516,7 @@ async def test_stream_api_key_settlement_outlives_caller_cancel_and_closes_repo(
             "input_tokens": 12,
             "output_tokens": 34,
             "cached_input_tokens": 5,
+            "cache_write_input_tokens": None,
             "service_tier": "default",
         }
     ]

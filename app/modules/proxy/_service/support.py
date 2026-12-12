@@ -404,6 +404,7 @@ class _StreamSettlement:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
     error_code: str | None = None
     error_message: str | None = None
     error: UpstreamError | None = None
@@ -425,6 +426,7 @@ class _StreamUsageAccounting:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cached_input_tokens: int | None = None
+    cache_write_input_tokens: int | None = None
     reasoning_tokens: int | None = None
 
 
@@ -443,9 +445,11 @@ def _usage_accounting_from_mapping(usage: Mapping[str, Any]) -> _StreamUsageAcco
         return None
 
     cached_input_tokens = None
+    cache_write_input_tokens = None
     input_details = usage.get("input_tokens_details")
     if isinstance(input_details, Mapping):
         cached_input_tokens = _token_int(input_details.get("cached_tokens"))
+        cache_write_input_tokens = _token_int(input_details.get("cache_write_tokens"))
 
     reasoning_tokens = None
     output_details = usage.get("output_tokens_details")
@@ -456,6 +460,7 @@ def _usage_accounting_from_mapping(usage: Mapping[str, Any]) -> _StreamUsageAcco
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached_input_tokens,
+        cache_write_input_tokens=cache_write_input_tokens,
         reasoning_tokens=reasoning_tokens,
     )
 
@@ -464,11 +469,15 @@ def _usage_accounting_from_response_usage(usage: Any) -> _StreamUsageAccounting:
     input_tokens = usage.input_tokens if usage else None
     output_tokens = usage.output_tokens if usage else None
     cached_input_tokens = usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else None
+    cache_write_input_tokens = (
+        usage.input_tokens_details.cache_write_tokens if usage and usage.input_tokens_details else None
+    )
     reasoning_tokens = usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
     return _StreamUsageAccounting(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached_input_tokens,
+        cache_write_input_tokens=cache_write_input_tokens,
         reasoning_tokens=reasoning_tokens,
     )
 

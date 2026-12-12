@@ -30,7 +30,7 @@ from app.core.exceptions import ProxyModelNotAllowed, ProxyRateLimitError
 from app.core.multipart import MultipartPolicy
 from app.core.openai.host_models import resolve_default_host_model
 from app.core.openai.model_registry import get_model_registry
-from app.db.models import ApiKeyUsageReservation, DashboardSettings
+from app.db.models import ApiKeyUsageReservation, DashboardSettings, RequestLog
 from app.db.session import SessionLocal
 from app.modules.api_keys.repository import ApiKeysRepository
 
@@ -115,6 +115,7 @@ def _install_host_gated_upstream(
     monkeypatch: pytest.MonkeyPatch,
     *,
     accepted_host_model: str,
+    input_details: dict[str, int] | None = None,
     captured: dict[str, Any],
 ) -> None:
     """Reject a wrong host with a public upstream error, never an assertion."""
@@ -158,7 +159,9 @@ def _install_host_gated_upstream(
                     "id": "resp_images_host",
                     "object": "response",
                     "status": "completed",
-                    "tool_usage": {"image_gen": {"input_tokens": 3, "output_tokens": 5}},
+                    "tool_usage": {
+                        "image_gen": {"input_tokens": 3, "output_tokens": 5, "input_tokens_details": input_details}
+                    },
                 },
             }
         )
@@ -2052,3 +2055,46 @@ async def test_transparent_images_propagate_upstream_rejection(async_client, mon
     assert len(calls) == 1
     assert cast(dict[str, Any], calls[0].tools[0])["model"] == "gpt-image-2"
     assert cast(dict[str, Any], calls[0].tools[0])["background"] == "transparent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["generations", "edits"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("writes", [None, 0, 2])
+async def test_image_cache_write_accounting(async_client, monkeypatch, route, stream, writes):
+    await _enable_api_key_auth(async_client)
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "image-accounting",
+            "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1000000}],
+        },
+    )
+    assert created.status_code == 200, created.text
+    await _import_account(async_client, "acc_images_usage", "img-usage@example.com")
+    await _install_host_catalog_state(monkeypatch, "both_visible")
+    details = {"cached_tokens": 1}
+    if writes is not None:
+        details["cache_write_tokens"] = writes
+    _install_host_gated_upstream(monkeypatch, accepted_host_model=_LUNA_HOST_MODEL, captured={}, input_details=details)
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+    fields = {"model": "gpt-image-2", "prompt": "a red circle", "stream": stream}
+    if route == "generations":
+        response = await async_client.post("/v1/images/generations", headers=headers, json=fields)
+    else:
+        response = await async_client.post(
+            "/v1/images/edits",
+            headers=headers,
+            data=fields,
+            files={"image": ("source.png", base64.b64decode(_PNG_1X1_B64), "image/png")},
+        )
+    assert response.status_code == 200, response.text
+    async with SessionLocal() as session:
+        reservation = (await session.scalars(select(ApiKeyUsageReservation))).one()
+        log = (await session.scalars(select(RequestLog))).one()
+        assert reservation.status == "finalized"
+        for record in (reservation, log):
+            assert record.model == "gpt-image-2"
+            assert (record.input_tokens, record.output_tokens) == (3, 5)
+            assert record.cached_input_tokens == 1
+            assert record.cache_write_input_tokens == writes

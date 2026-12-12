@@ -2645,25 +2645,7 @@ async def _proxy_images_generation_request(
                 # is cancelled mid-flight (e.g. client disconnect). Without
                 # this, an interrupted SSE response would leave the
                 # request_logs row pinned to the internal host model.
-                response_id = captured.get("response_id")
-                if response_id and isinstance(response_id, str):
-                    await context.service.rewrite_request_log_model(response_id, public_model)
-                # Finalize the reservation from the captured
-                # ``tool_usage.image_gen`` tokens (or release if
-                # upstream never produced a usable image). This is the
-                # single point where the image API charges API-key
-                # limits; standard stream settlement is bypassed via
-                # ``api_key_reservation=None`` above.
-                _input = captured.get("image_input_tokens")
-                _output = captured.get("image_output_tokens")
-                _cached = captured.get("image_cached_input_tokens")
-                await _finalize_image_reservation(
-                    reservation,
-                    model=public_model,
-                    input_tokens=_input if isinstance(_input, int) else None,
-                    output_tokens=_output if isinstance(_output, int) else None,
-                    cached_input_tokens=_cached if isinstance(_cached, int) else None,
-                )
+                await _settle_image_usage(context, captured, reservation, public_model)
                 stream_outcome = captured.get("image_stream_outcome")
                 if not isinstance(stream_outcome, str):
                     stream_outcome = "stream_closed"
@@ -2704,19 +2686,7 @@ async def _proxy_images_generation_request(
             headers=rate_limit_headers,
         )
 
-    response_id = captured.get("response_id")
-    if response_id and isinstance(response_id, str):
-        await context.service.rewrite_request_log_model(response_id, public_model)
-    _input = captured.get("image_input_tokens")
-    _output = captured.get("image_output_tokens")
-    _cached = captured.get("image_cached_input_tokens")
-    await _finalize_image_reservation(
-        reservation,
-        model=public_model,
-        input_tokens=_input if isinstance(_input, int) else None,
-        output_tokens=_output if isinstance(_output, int) else None,
-        cached_input_tokens=_cached if isinstance(_cached, int) else None,
-    )
+    await _settle_image_usage(context, captured, reservation, public_model)
 
     if error_envelope is not None:
         error_status = _status_for_image_error_envelope(error_envelope)
@@ -2940,25 +2910,7 @@ async def _proxy_images_edit_request(
                 # is cancelled mid-flight (e.g. client disconnect). Without
                 # this, an interrupted SSE response would leave the
                 # request_logs row pinned to the internal host model.
-                response_id = captured.get("response_id")
-                if response_id and isinstance(response_id, str):
-                    await context.service.rewrite_request_log_model(response_id, public_model)
-                # Finalize the reservation from the captured
-                # ``tool_usage.image_gen`` tokens (or release if
-                # upstream never produced a usable image). This is the
-                # single point where the image API charges API-key
-                # limits; standard stream settlement is bypassed via
-                # ``api_key_reservation=None`` above.
-                _input = captured.get("image_input_tokens")
-                _output = captured.get("image_output_tokens")
-                _cached = captured.get("image_cached_input_tokens")
-                await _finalize_image_reservation(
-                    reservation,
-                    model=public_model,
-                    input_tokens=_input if isinstance(_input, int) else None,
-                    output_tokens=_output if isinstance(_output, int) else None,
-                    cached_input_tokens=_cached if isinstance(_cached, int) else None,
-                )
+                await _settle_image_usage(context, captured, reservation, public_model)
                 stream_outcome = captured.get("image_stream_outcome")
                 if not isinstance(stream_outcome, str):
                     stream_outcome = "stream_closed"
@@ -2999,19 +2951,7 @@ async def _proxy_images_edit_request(
             headers=rate_limit_headers,
         )
 
-    response_id = captured.get("response_id")
-    if response_id and isinstance(response_id, str):
-        await context.service.rewrite_request_log_model(response_id, public_model)
-    _input = captured.get("image_input_tokens")
-    _output = captured.get("image_output_tokens")
-    _cached = captured.get("image_cached_input_tokens")
-    await _finalize_image_reservation(
-        reservation,
-        model=public_model,
-        input_tokens=_input if isinstance(_input, int) else None,
-        output_tokens=_output if isinstance(_output, int) else None,
-        cached_input_tokens=_cached if isinstance(_cached, int) else None,
-    )
+    await _settle_image_usage(context, captured, reservation, public_model)
 
     if error_envelope is not None:
         error_status = _status_for_image_error_envelope(error_envelope)
@@ -5329,6 +5269,40 @@ async def _release_reservation(reservation: ApiKeyUsageReservationData | None) -
         await service.release_usage_reservation(reservation.reservation_id)
 
 
+async def _settle_image_usage(
+    context: ProxyContext,
+    captured: Mapping[str, object],
+    reservation: ApiKeyUsageReservationData | None,
+    model: str,
+) -> None:
+    def count(key: str) -> int | None:
+        value = captured.get(key)
+        return value if isinstance(value, int) else None
+
+    input_tokens = count("image_input_tokens")
+    output_tokens = count("image_output_tokens")
+    cached = count("image_cached_input_tokens")
+    writes = count("image_cache_write_input_tokens")
+    response_id = captured.get("response_id")
+    if isinstance(response_id, str) and response_id:
+        await context.service.rewrite_request_log_model(
+            response_id,
+            model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached,
+            cache_write_input_tokens=writes,
+        )
+    await _finalize_image_reservation(
+        reservation,
+        model=model,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=cached,
+        cache_write_input_tokens=writes,
+    )
+
+
 async def _finalize_image_reservation(
     reservation: ApiKeyUsageReservationData | None,
     *,
@@ -5336,6 +5310,7 @@ async def _finalize_image_reservation(
     input_tokens: int | None,
     output_tokens: int | None,
     cached_input_tokens: int | None = None,
+    cache_write_input_tokens: int | None = None,
 ) -> None:
     """Finalize the API-key usage reservation for a ``/v1/images/*`` call.
 
@@ -5369,6 +5344,7 @@ async def _finalize_image_reservation(
                 input_tokens=int(input_tokens or 0),
                 output_tokens=int(output_tokens or 0),
                 cached_input_tokens=int(cached_input_tokens or 0),
+                cache_write_input_tokens=cache_write_input_tokens,
                 service_tier=None,
             )
     except Exception:

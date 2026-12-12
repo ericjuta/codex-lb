@@ -354,7 +354,14 @@ async def test_automations_run_history_keeps_claimed_model_snapshot(async_client
 
     async def _fake_compact(request, *_args, **_kwargs):
         compact_requests.append(request)
-        return SimpleNamespace(id="resp-model-snapshot")
+        return SimpleNamespace(
+            id="resp-model-snapshot",
+            usage=SimpleNamespace(
+                input_tokens=10,
+                output_tokens=1,
+                input_tokens_details=SimpleNamespace(cached_tokens=3, cache_write_tokens=4),
+            ),
+        )
 
     monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
 
@@ -433,6 +440,7 @@ async def test_automations_run_history_keeps_claimed_model_snapshot(async_client
         assert len(matching_logs) == 1
         assert matching_logs[0].model == "automation-reasoning-xhigh"
         assert matching_logs[0].reasoning_effort == "xhigh"
+        assert matching_logs[0].cache_write_input_tokens == 4
 
 
 @pytest.mark.asyncio
