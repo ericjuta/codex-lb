@@ -261,10 +261,18 @@ async def lifespan(app: FastAPI):
     elif settings.metrics_enabled:
         logger.warning("Metrics endpoint enabled but prometheus-client is not installed")
 
+    ring_stop = asyncio.Event()
+
+    async def _ring_delay(seconds: float) -> None:
+        try:
+            async with asyncio.timeout(seconds):
+                await ring_stop.wait()
+        except TimeoutError:
+            pass
+
     async def _complete_bridge_registration(svc: RingMembershipService, iid: str) -> None:
         if bridge_endpoint_base_url is None:
             await _activate_bridge_membership(svc, iid)
-            startup_module.mark_bridge_registration_complete()
             return
         await _validate_bridge_advertise_endpoint_for_multi_replica(
             svc=svc,
@@ -272,17 +280,24 @@ async def lifespan(app: FastAPI):
             instance_id=iid,
             endpoint_base_url=bridge_endpoint_base_url,
         )
+        if ring_stop.is_set():
+            return
         await svc.register(iid, endpoint_base_url=None)
+        if ring_stop.is_set():
+            return
         await _wait_for_bridge_advertise_endpoint(
             bridge_endpoint_base_url,
             connect_timeout_seconds=settings.upstream_connect_timeout_seconds,
         )
+        if ring_stop.is_set():
+            return
         await svc.heartbeat(iid, endpoint_base_url=bridge_endpoint_base_url)
-        startup_module.mark_bridge_registration_complete()
 
     async def _heartbeat_only(svc: RingMembershipService, iid: str) -> None:
-        while True:
-            await asyncio.sleep(RING_HEARTBEAT_INTERVAL_SECONDS)
+        while not ring_stop.is_set():
+            await _ring_delay(RING_HEARTBEAT_INTERVAL_SECONDS)
+            if ring_stop.is_set():
+                return
             try:
                 await svc.heartbeat(iid, endpoint_base_url=bridge_endpoint_base_url)
             except Exception:
@@ -290,16 +305,21 @@ async def lifespan(app: FastAPI):
 
     async def _register_and_heartbeat(svc: RingMembershipService, iid: str) -> None:
         attempt = 0
-        while True:
+        while not ring_stop.is_set():
             attempt += 1
             try:
                 await _complete_bridge_registration(svc, iid)
+                if ring_stop.is_set():
+                    return
+                startup_module.mark_bridge_registration_complete()
                 logger.info("Registered in bridge ring", extra={"instance_id": iid, "attempt": attempt})
                 break
             except Exception:
+                if ring_stop.is_set():
+                    return
                 delay = min(5.0 * (2 ** min(attempt - 1, 5)), 60.0)
                 logger.warning("Ring registration attempt %d failed, retrying in %.0fs", attempt, delay, exc_info=True)
-                await asyncio.sleep(delay)
+                await _ring_delay(delay)
         await _heartbeat_only(svc, iid)
 
     async def _activate_bridge_membership(svc: RingMembershipService, iid: str) -> None:
@@ -356,9 +376,11 @@ async def lifespan(app: FastAPI):
             except Exception:
                 logger.warning("Failed to close HTTP bridge sessions during shutdown", exc_info=True)
 
-        # Cancel heartbeat and age the shared ring row near expiry.
+        # Stop heartbeat and age the shared ring row near expiry.
         if heartbeat_task is not None:
-            heartbeat_task.cancel()
+            # Let wait_for issue the only cancellation. A second cancellation
+            # can interrupt SQLAlchemy while it closes a busy SQLite connection.
+            ring_stop.set()
             try:
                 await asyncio.wait_for(heartbeat_task, timeout=2)
             except (asyncio.CancelledError, TimeoutError):
