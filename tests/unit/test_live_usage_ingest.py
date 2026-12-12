@@ -355,7 +355,7 @@ async def test_live_ingest_stop_during_session_close_does_not_wait_for_more_work
 
     writes = AsyncMock()
     monkeypatch.setattr(live_ingest, "get_background_session", background_session)
-    monkeypatch.setattr(live_ingest, "UsageRepository", lambda _session: SimpleNamespace(add_entry=writes))
+    monkeypatch.setattr(live_ingest, "UsageRepository", lambda _session: SimpleNamespace(add_account_snapshot=writes))
     monkeypatch.setattr(live_ingest, "get_rate_limit_headers_cache", lambda: _BlockedHeadersCache())
     ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=0)
     ingestor._last_cache_invalidation = time.monotonic() if invalidation == "throttled" else 0.0
@@ -376,7 +376,7 @@ async def test_live_ingest_stop_during_session_close_does_not_wait_for_more_work
         unblock.set()
         await asyncio.wait({stopping}, timeout=2)
     session.close.assert_awaited_once()
-    assert writes.await_count >= 1
+    writes.assert_awaited_once()
     assert invalidations == []
     assert ingestor._trailing_invalidation is None
 

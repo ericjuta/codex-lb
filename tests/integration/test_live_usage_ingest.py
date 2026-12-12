@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import TokenEncryptor
 from app.core.usage import live_hub
@@ -273,3 +276,95 @@ async def test_live_ingestion_kill_switch_disables_publishing(monkeypatch, db_se
     finally:
         await live_ingest.stop_live_usage_ingestor()
         get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_live_snapshot_rolls_back_and_can_retry(db_setup, monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    account_id = "acc_live_atomic"
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account(account_id, "atomic@example.com"))
+
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=60)
+    invalidate = AsyncMock()
+    monkeypatch.setattr(ingestor, "_invalidate_caches_throttled", invalidate)
+    item = live_ingest._QueuedSnapshot(account_id, None, _snapshot(), utcnow())
+    commit = AsyncSession.commit
+    flushed = asyncio.Event()
+
+    async def interrupt_write(session: AsyncSession) -> None:
+        # Force separate inserts even when the driver batches rows.
+        rows = [row for row in session.new if isinstance(row, UsageHistory)]
+        for row in rows:
+            if row.window == "primary":
+                await session.flush([row])
+            elif row.window == "secondary":
+                flushed.set()
+                if cancel:
+                    await asyncio.Event().wait()
+                del row.used_percent  # Force a NOT NULL violation on the second insert.
+        await commit(session)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", interrupt_write)
+        if cancel:
+            task = asyncio.create_task(ingestor._ingest(item))
+            await asyncio.wait_for(flushed.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(IntegrityError):
+                await ingestor._ingest(item)
+
+    invalidate.assert_not_awaited()
+    async with SessionLocal() as session:
+        repo = UsageRepository(session)
+        for window in ("primary", "secondary"):
+            assert await repo.latest_entry_for_account(account_id, window=window) is None
+
+    await ingestor._ingest(item)
+    invalidate.assert_awaited_once()
+    primary, secondary = await _wait_for_rows(account_id)
+    assert primary is not None and secondary is not None
+    assert primary.recorded_at == secondary.recorded_at == item.observed_at
+    assert secondary.credits_balance is None
+
+
+@pytest.mark.asyncio
+async def test_live_snapshot_retries_one_sqlite_lock(db_setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    from app.db.sqlite_retry import session_uses_sqlite
+
+    account_id = "acc_live_retry"
+    async with SessionLocal() as session:
+        if not session_uses_sqlite(session):
+            pytest.skip("SQLite lock retry")
+        await AccountsRepository(session).upsert(_make_account(account_id, "lock@example.com"))
+    ingestor = live_ingest.LiveUsageIngestor(queue_size=2, write_min_interval_seconds=60)
+    invalidate = AsyncMock()
+    monkeypatch.setattr(ingestor, "_invalidate_caches_throttled", invalidate)
+    commit = AsyncSession.commit
+    attempts: list[list[UsageHistory]] = []
+
+    async def lock_once(session: AsyncSession) -> None:
+        rows = [row for row in session.new if isinstance(row, UsageHistory) and row.account_id == account_id]
+        if rows:
+            attempts.append(rows)
+            if len(attempts) == 1:
+                await session.flush([rows[0]])
+                raise sqlite3.OperationalError("database is locked")
+        await commit(session)
+
+    monkeypatch.setattr(AsyncSession, "commit", lock_once)
+    ingestor.start()
+    try:
+        ingestor.publish(_snapshot(), account_id=account_id)
+        primary, secondary = await _wait_for_rows(account_id)
+    finally:
+        await ingestor.stop()
+    assert primary is not None and secondary is not None
+    assert len(attempts) == 2
+    assert primary.recorded_at == secondary.recorded_at == attempts[0][0].recorded_at
+    invalidate.assert_awaited_once()

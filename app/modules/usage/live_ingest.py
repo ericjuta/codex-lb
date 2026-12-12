@@ -16,9 +16,10 @@ from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.time import utcnow
 from app.db.models import Account
 from app.db.session import get_background_session
+from app.db.sqlite_retry import retry_sqlite_lock, session_uses_sqlite
 from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.rate_limit_cache import get_rate_limit_headers_cache
-from app.modules.usage.repository import UsageRepository
+from app.modules.usage.repository import UsageRepository, UsageWindowWrite
 
 logger = logging.getLogger(__name__)
 
@@ -189,54 +190,33 @@ class LiveUsageIngestor:
             and usage_core.is_monthly_window_minutes(primary.window_minutes)
         ):
             monthly, primary, secondary = primary, None, None
+        windows: list[UsageWindowWrite] = []
+        for name, window in (("primary", primary), ("secondary", secondary), ("monthly", monthly)):
+            if window is None:
+                continue
+            # As in polling, only the first reported window carries credits.
+            windows.append(
+                UsageWindowWrite(
+                    window=name,
+                    used_percent=float(window.used_percent),
+                    reset_at=window.reset_at,
+                    window_minutes=window.window_minutes,
+                    credits_has=snapshot.credits_has if not windows else None,
+                    credits_unlimited=snapshot.credits_unlimited if not windows else None,
+                    credits_balance=snapshot.credits_balance if not windows else None,
+                )
+            )
         async with get_background_session() as session:
             repo = UsageRepository(session)
-            if primary is not None:
-                await repo.add_entry(
-                    account_id=account_id,
-                    used_percent=float(primary.used_percent),
-                    input_tokens=None,
-                    output_tokens=None,
-                    window="primary",
-                    reset_at=primary.reset_at,
-                    window_minutes=primary.window_minutes,
-                    credits_has=snapshot.credits_has,
-                    credits_unlimited=snapshot.credits_unlimited,
-                    credits_balance=snapshot.credits_balance,
-                    recorded_at=item.observed_at,
-                )
-            if secondary is not None:
-                # Mirror the poller: credits normally ride the primary row.
-                # A secondary-only snapshot (e.g. the short window is not
-                # being reported) must still carry the fresh credit state.
-                secondary_carries_credits = primary is None
-                await repo.add_entry(
-                    account_id=account_id,
-                    used_percent=float(secondary.used_percent),
-                    input_tokens=None,
-                    output_tokens=None,
-                    window="secondary",
-                    reset_at=secondary.reset_at,
-                    window_minutes=secondary.window_minutes,
-                    credits_has=snapshot.credits_has if secondary_carries_credits else None,
-                    credits_unlimited=snapshot.credits_unlimited if secondary_carries_credits else None,
-                    credits_balance=snapshot.credits_balance if secondary_carries_credits else None,
-                    recorded_at=item.observed_at,
-                )
-            if monthly is not None:
-                await repo.add_entry(
-                    account_id=account_id,
-                    used_percent=float(monthly.used_percent),
-                    input_tokens=None,
-                    output_tokens=None,
-                    window="monthly",
-                    reset_at=monthly.reset_at,
-                    window_minutes=monthly.window_minutes,
-                    credits_has=snapshot.credits_has,
-                    credits_unlimited=snapshot.credits_unlimited,
-                    credits_balance=snapshot.credits_balance,
-                    recorded_at=item.observed_at,
-                )
+
+            async def write_snapshot() -> None:
+                # The repository rolls back the whole snapshot before a retry.
+                await repo.add_account_snapshot(account_id, windows, recorded_at=item.observed_at)
+
+            if session_uses_sqlite(session):
+                await retry_sqlite_lock(write_snapshot, operation_name="live_usage_snapshot", logger=logger)
+            else:
+                await write_snapshot()
         self._last_write[account_id] = (_fingerprint(snapshot), time.monotonic())
         # Do not start optional cache work that stop() would then wait for.
         if self._stop_requested():
