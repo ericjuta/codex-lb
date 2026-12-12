@@ -1,0 +1,2 @@
+- [x] 1.1 Verify bridge identity and block new connections across container replacement.
+- [x] 1.2 Exercise diversion and resume in isolated namespaces.
