@@ -3,7 +3,9 @@
 ## Purpose
 
 Define dashboard surface contracts so settings, account management, and operational views stay coherent across the SPA.
+
 ## Requirements
+
 ### Requirement: Settings page
 The Settings page SHALL include sections for: routing settings (sticky threads, reset priority, prompt-cache affinity TTL), password management (setup/change/remove), TOTP management (setup/disable), API key auth toggle, API key management (table, create, edit, delete, regenerate), and sticky-session administration.
 
@@ -80,6 +82,7 @@ The page SHALL offer selected-account OpenCode-compatible `auth.json` export wit
 - **THEN** the dashboard requests a per-account export from the backend
 - **AND** shows copy/download controls for the official OpenCode `auth.json` payload
 - **AND** warns that the payload contains raw account tokens
+
 ### Requirement: Device OAuth replacement preserves polling cancellation
 
 Starting a replacement device OAuth flow SHALL cancel any previous pending device poll. Cancellation during route-resolution database cleanup MUST remain effective after cleanup completes, before the previous poll starts token exchange. The replacement flow MUST remain available for polling.
@@ -850,3 +853,11 @@ The authenticated dashboard SHALL keep its header, main landmark, status region,
 - **WHEN** the operator activates reload after a lazy import rejection
 - **THEN** the browser fully navigates the current URL
 - **AND** the route renders when its chunk becomes available
+
+### Requirement: Responsive dashboard account summary
+The dashboard Accounts header SHALL keep all three count-label pairs fully visible at 320 CSS pixels without horizontal scrolling, wrapping between pairs as needed.
+
+#### Scenario: Narrow dashboard
+- **WHEN** the dashboard is displayed at 320 CSS pixels in weekly pace or request heatmap mode
+- **THEN** registered, active, and unavailable are each visible on the same line as their respective count
+- **AND** the account summary fits within the dashboard content width

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 import {
   accounts,
@@ -175,3 +175,38 @@ test("login", async ({ page }) => {
     waitFor: 'input[type="password"]',
   });
 });
+
+for (const mode of ["weeklyPace", "requestHeatmap"] as const) {
+  test(`dashboard account summary fits at 320px — ${mode}`, async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.addInitScript((value) => localStorage.setItem("codex-lb-dashboard-display-mode", value), mode);
+    await interceptApi(page);
+    await page.route("**/api/dashboard/request-activity**", (route) => fulfill(route, { days: [] }));
+    await page.goto("http://localhost:4173/dashboard");
+    const panel = mode === "weeklyPace"
+      ? page.getByRole("region", { name: "Weekly credits pace" })
+      : page.getByTestId("request-activity-heatmap");
+    await expect(panel).toBeVisible();
+    const summary = page.getByTestId("dashboard-account-summary-line");
+    await expect(summary).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    for (const label of ["registered", "active", "unavailable"]) {
+      const text = summary.getByText(label, { exact: true });
+      await expect(text).toBeVisible();
+      const bounds = await text.evaluate((element) => {
+        const rect = element.getBoundingClientRect();
+        const count = element.previousElementSibling!.getBoundingClientRect();
+        return { right: rect.right, sameLine: rect.top === count.top };
+      });
+      expect(bounds.right).toBeLessThanOrEqual(320);
+      expect(bounds.sameLine).toBe(true);
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const heading = page.getByRole("heading", { name: "Accounts", exact: true });
+    const title = await heading.boundingBox();
+    const line = await summary.boundingBox();
+    expect(line!.x).toBeGreaterThan(title!.x + title!.width);
+    expect(line!.y).toBeLessThan(title!.y + title!.height);
+  });
+}
