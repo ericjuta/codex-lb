@@ -382,6 +382,30 @@ def test_budget_safe_selection_keeps_preserve_behind_over_budget_normal():
     assert result.account.account_id == "normal"
 
 
+def test_drain_budget_filter_keeps_excluded_account_for_backoff_fallback():
+    now = time.time()
+    states = [
+        AccountState(
+            "pro",
+            AccountStatus.ACTIVE,
+            used_percent=5.0,
+            model_error_count=3,
+            model_last_error_at=now - 10,
+        ),
+        AccountState("plus", AccountStatus.ACTIVE, used_percent=100.0),
+    ]
+
+    result = _select_account_preferring_budget_safe(
+        states,
+        prefer_earlier_reset=False,
+        routing_strategy="reset_drain",
+        budget_threshold_pct=95.0,
+    )
+
+    assert result.account is not None
+    assert result.account.account_id == "pro"
+
+
 def test_opportunistic_burn_first_can_reach_zero_when_another_account_remains():
     now = 1_700_000_000.0
     states = [
@@ -3899,6 +3923,70 @@ def test_model_cooldown_skips_the_account_and_reports_the_wait():
     assert alone.error_message is not None
     assert "Try again in" in alone.error_message
     assert cooling.model_cooldown_until == now + 30
+
+
+def test_model_cooldown_account_joins_the_backoff_fallback_pool():
+    now = 1_700_000_000.0
+    cooling = AccountState("a", AccountStatus.ACTIVE, used_percent=5.0, model_cooldown_until=now + 20)
+    recovers_later = AccountState(
+        "b",
+        AccountStatus.ACTIVE,
+        used_percent=50.0,
+        model_error_count=3,
+        model_last_error_at=now - 5,
+    )
+
+    result = select_account([cooling, recovers_later], now=now)
+
+    assert result.account is cooling
+    assert select_account([cooling, recovers_later], now=now, allow_backoff_fallback=False).account is None
+
+
+def test_hard_blocked_states_let_backoff_fallback_probe_a_filtered_pool():
+    now = 1_700_000_000.0
+    backed_off = AccountState(
+        "pro",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        model_error_count=3,
+        model_last_error_at=now - 10,
+    )
+    over_budget = AccountState("plus", AccountStatus.ACTIVE, used_percent=100.0)
+
+    alone = select_account([backed_off], now=now)
+    assert alone.account is None
+    assert alone.error_message == "No available accounts"
+
+    result = select_account([backed_off], now=now, hard_blocked_states=[over_budget])
+    assert result.account is backed_off
+
+
+def test_hard_blocked_quota_state_supplies_the_retry_hint_when_fallback_is_disabled():
+    now = 1_700_000_000.0
+    backed_off = AccountState(
+        "pro",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        model_error_count=3,
+        model_last_error_at=now - 10,
+    )
+    quota = AccountState(
+        "plus",
+        AccountStatus.QUOTA_EXCEEDED,
+        used_percent=100.0,
+        reset_at=int(now + 120),
+    )
+
+    result = select_account(
+        [backed_off],
+        now=now,
+        allow_backoff_fallback=False,
+        hard_blocked_states=[quota],
+    )
+
+    assert result.account is None
+    assert result.error_message is not None
+    assert "Try again in" in result.error_message
 
 
 def test_error_backoff_expired_account_does_not_immediately_relock():

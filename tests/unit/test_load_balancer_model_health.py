@@ -144,6 +144,23 @@ async def test_model_errors_drain_the_account_for_that_model_only() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reset_drain_probes_backed_off_account_when_the_other_is_over_budget() -> None:
+    pro = _make_account("acc-drain-pro")
+    plus = _make_account("acc-drain-plus")
+    balancer = _balancer(pro, plus, primary_used_percent={pro.id: 5.0, plus.id: 100.0})
+    await balancer.record_errors(pro, 3, model=THROTTLED_MODEL)
+
+    selection = await balancer.select_account(
+        routing_strategy="reset_drain",
+        model=THROTTLED_MODEL,
+        budget_threshold_pct=95.0,
+    )
+
+    assert selection.account is not None
+    assert selection.account.id == pro.id
+
+
+@pytest.mark.asyncio
 async def test_model_health_entries_per_account_are_bounded() -> None:
     account = _make_account("acc-model-bound")
     balancer = _balancer(account)

@@ -393,6 +393,8 @@ def _error_backoff_expires_at(state: AccountState) -> float:
             expires_at,
             (state.model_last_error_at or 0.0) + _error_backoff_seconds(state.model_error_count),
         )
+    if state.model_cooldown_until is not None:
+        expires_at = max(expires_at, state.model_cooldown_until)
     return expires_at
 
 
@@ -404,6 +406,7 @@ def select_account(
     prefer_earlier_reset_window: ResetPreferenceWindow = "secondary",
     routing_strategy: RoutingStrategy = "capacity_weighted",
     allow_backoff_fallback: bool = True,
+    hard_blocked_states: Iterable[AccountState] = (),
     deterministic_probe: bool = False,
     relative_availability_power: float = DEFAULT_RELATIVE_AVAILABILITY_POWER,
     relative_availability_top_k: int = DEFAULT_RELATIVE_AVAILABILITY_TOP_K,
@@ -479,6 +482,7 @@ def select_account(
     available: list[AccountState] = []
     in_error_backoff: list[AccountState] = []
     all_states = list(states)
+    excluded_hard_blocked_states = list(hard_blocked_states)
     bypass_account_ids = None if bypass_quota_exceeded_account_ids is None else set(bypass_quota_exceeded_account_ids)
 
     for state in all_states:
@@ -515,6 +519,7 @@ def select_account(
         if state.cooldown_until and current < state.cooldown_until:
             continue
         if state.model_cooldown_until and current < state.model_cooldown_until:
+            in_error_backoff.append(state)
             continue
         if state.error_count >= 3:
             backoff = _error_backoff_seconds(state.error_count)
@@ -542,7 +547,7 @@ def select_account(
 
     if not available:
         in_error_backoff_ids = {state.account_id for state in in_error_backoff}
-        hard_blocked_exists = any(
+        hard_blocked_exists = bool(excluded_hard_blocked_states) or any(
             state.status
             in (
                 AccountStatus.PAUSED,
@@ -562,11 +567,12 @@ def select_account(
                     return SelectionResult(None, f"opportunistic burn window closed: {reason}")
                 available = opportunistic_available
         else:
-            reauth_required = [s for s in all_states if s.status == AccountStatus.REAUTH_REQUIRED]
-            deactivated = [s for s in all_states if s.status == AccountStatus.DEACTIVATED]
-            paused = [s for s in all_states if s.status == AccountStatus.PAUSED]
-            rate_limited = [s for s in all_states if s.status == AccountStatus.RATE_LIMITED]
-            quota_exceeded = [s for s in all_states if s.status == AccountStatus.QUOTA_EXCEEDED]
+            hint_states = all_states + excluded_hard_blocked_states
+            reauth_required = [s for s in hint_states if s.status == AccountStatus.REAUTH_REQUIRED]
+            deactivated = [s for s in hint_states if s.status == AccountStatus.DEACTIVATED]
+            paused = [s for s in hint_states if s.status == AccountStatus.PAUSED]
+            rate_limited = [s for s in hint_states if s.status == AccountStatus.RATE_LIMITED]
+            quota_exceeded = [s for s in hint_states if s.status == AccountStatus.QUOTA_EXCEEDED]
 
             if not rate_limited and not quota_exceeded:
                 if paused and reauth_required and deactivated:
@@ -590,7 +596,7 @@ def select_account(
                     return SelectionResult(None, _format_retry_hint(wait_seconds))
             cooldowns = [
                 until
-                for s in all_states
+                for s in hint_states
                 for until in (s.cooldown_until, s.model_cooldown_until)
                 if until and until > current
             ]
